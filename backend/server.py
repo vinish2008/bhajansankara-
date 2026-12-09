@@ -80,6 +80,11 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(_request: Request, exc: Exception):
+    return JSONResponse(status_code=500, content={"detail": str(exc)})
+
+
 def get_repo():
     global repo
     if repo is None:
@@ -256,10 +261,27 @@ async def api_complete_payment(req_id: int, body: PaymentCompleteBody):
     return updated
 
 
-@app.post("/api/seva", status_code=201)
+@app.post("/api/seva", status_code=200)
 async def api_create_seva(body: SevaCreate):
     created = get_repo().create_seva(body.model_dump())
-    email_result = send_seva_thankyou_email(created)
+    try:
+        email_result = send_seva_thankyou_email(
+            recipient_email=created.get("donor_email") or body.donor_email,
+            donor_name=created["donor_name"],
+            category=created["category"],
+            amount=float(created["amount"]),
+            seva_code=created["seva_code"],
+            upi_txn_id=created["upi_txn_id"],
+            sankalpam=created.get("sankalpam") or "",
+            seva_date=str(created.get("created_at") or "")[:10],
+        )
+    except Exception as exc:
+        email_result = {
+            "sent": False,
+            "smtp_status": "error",
+            "subject": "",
+            "error_detail": str(exc),
+        }
     await broadcast_sync("seva_created")
     return {**created, "email": email_result}
 

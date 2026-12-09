@@ -79,7 +79,9 @@ export const SevaPage: React.FC<SevaPageProps> = ({ lang, data, onBack, onRefres
       setNakshatram('');
       setPurpose('');
       setUpiTxnId('');
-      await onRefresh();
+      onRefresh().catch(() => {
+        // Keep confirmation banner visible even if background refresh times out
+      });
       const emailSent = Boolean(created.email?.sent);
       const smtpStatus = created.email?.smtp_status || (submittedEmail ? 'queued' : 'skipped_no_email');
       setReceiptBanner({

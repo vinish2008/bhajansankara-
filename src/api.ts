@@ -13,9 +13,9 @@ import type {
 const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
 export const API_BASE_URL = (RAW_API_BASE || 'https://bhajansankara.onrender.com').replace(/\/+$/, '');
 const BOOTSTRAP_CACHE_KEY = 'bhajansankara_bootstrap_cache_v1';
-export const REQUEST_TIMEOUT_MS = 25000;
+export const REQUEST_TIMEOUT_MS = 65000;
 export const COLD_START_MESSAGE =
-  'Waking up Bhajan Sankara server... Please wait a few seconds and tap Retry.';
+  'Waking up Bhajan Sankara server (~50s on first load)... Please wait a few seconds and tap Retry.';
 
 export const EMPTY_BOOTSTRAP_DATA: BootstrapData = {
   db_mode: 'connecting',
@@ -130,6 +130,12 @@ async function requestJson<T>(path: string, options?: RequestInit): Promise<T> {
   } catch (err) {
     if (isAbortLikeError(err)) {
       throw new Error(COLD_START_MESSAGE);
+    }
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    if (err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(rawMsg)) {
+      throw new Error(
+        'Unable to reach Bhajan Sankara server (server may be waking up or connection dropped). Please wait a few seconds and try again.'
+      );
     }
     throw err;
   } finally {
