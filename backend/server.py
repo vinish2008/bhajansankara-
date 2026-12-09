@@ -16,10 +16,10 @@ import secrets
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -62,7 +62,12 @@ app = FastAPI(title="Bhajan Sankara API", version="3.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[
+        "*",
+        "http://localhost",
+        "https://localhost",
+        "capacitor://localhost",
+    ],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -179,9 +184,24 @@ def _authorize_team_or_bearer(code: str, authorization: str | None) -> None:
 # ---------------------------------------------------------------------------
 # Public Endpoints
 # ---------------------------------------------------------------------------
-@app.get("/api/health")
-def api_health():
+@app.api_route("/api/health", methods=["GET", "HEAD"])
+def api_health(request: Request):
+    if request.method == "HEAD":
+        return Response(status_code=200)
     return {"ok": True, "db_mode": get_repo().mode}
+
+
+@app.api_route("/", methods=["GET", "HEAD"])
+def api_root(request: Request):
+    if request.method == "HEAD":
+        return Response(status_code=200)
+    index_html = DIST_DIR / "index.html"
+    if index_html.exists():
+        return FileResponse(index_html)
+    return JSONResponse(
+        {"ok": True, "service": "Bhajan Sankara API", "db_mode": get_repo().mode},
+        status_code=200,
+    )
 
 
 @app.get("/api/bootstrap")

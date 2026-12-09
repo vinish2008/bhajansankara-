@@ -112,7 +112,7 @@ img {
 .top-safe-shell {
   width: 100%;
   background-color: var(--maroon);
-  padding-top: max(env(safe-area-inset-top, 0px), 28px);
+  padding-top: env(safe-area-inset-top, 0px);
   position: relative;
   z-index: 60;
 }
@@ -554,7 +554,6 @@ img {
   background-color: rgba(250, 246, 238, 0.96);
   backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--border-subtle);
-  padding-top: env(safe-area-inset-top, 0px);
   min-height: var(--header-height);
   display: flex;
   align-items: center;

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { api } from '../api';
+import { api, COLD_START_MESSAGE, REQUEST_TIMEOUT_MS } from '../api';
 
 interface TeamPasscodeGateProps {
   title: string;
@@ -9,7 +9,7 @@ interface TeamPasscodeGateProps {
   children: React.ReactNode;
 }
 
-const VERIFY_TIMEOUT_MS = 3000;
+const VERIFY_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
 
 export const TeamPasscodeGate: React.FC<TeamPasscodeGateProps> = ({
   title,
@@ -54,7 +54,10 @@ export const TeamPasscodeGate: React.FC<TeamPasscodeGateProps> = ({
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-    const timeoutId = window.setTimeout(() => controller.abort(), VERIFY_TIMEOUT_MS);
+    const timeoutId = window.setTimeout(
+      () => controller.abort(new Error(COLD_START_MESSAGE)),
+      VERIFY_TIMEOUT_MS
+    );
 
     setChecking(true);
     setError('');
@@ -63,10 +66,11 @@ export const TeamPasscodeGate: React.FC<TeamPasscodeGateProps> = ({
       onUnlock(trimmed);
       setInputCode('');
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        setError('Verification timed out — ensure the backend server is running on port 8787.');
+      const msg = err instanceof Error ? err.message : String(err);
+      if ((err instanceof DOMException && err.name === 'AbortError') || /abort/i.test(msg)) {
+        setError(COLD_START_MESSAGE);
       } else {
-        setError(err instanceof Error ? err.message : 'Incorrect code');
+        setError(msg || 'Incorrect code');
       }
     } finally {
       window.clearTimeout(timeoutId);

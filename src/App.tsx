@@ -3,6 +3,7 @@ import { Calendar, Heart, Home, MapPin, Menu, Play, ShieldCheck } from 'lucide-r
 import bgmUrl from './assets/bgm.mp3';
 import {
   api,
+  COLD_START_MESSAGE,
   EMPTY_BOOTSTRAP_DATA,
   readCachedBootstrap,
 } from './api';
@@ -156,7 +157,10 @@ export const App: React.FC = () => {
         });
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to reach Bhajan Sankara server';
+      const raw = err instanceof Error ? err.message : String(err || '');
+      const msg = /abort/i.test(raw)
+        ? COLD_START_MESSAGE
+        : raw || COLD_START_MESSAGE;
       setSyncError(msg);
     }
   }, []);

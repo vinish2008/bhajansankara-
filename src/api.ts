@@ -11,8 +11,11 @@ import type {
 } from './types';
 
 const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
-export const API_BASE_URL = (RAW_API_BASE || 'http://192.168.137.106:8787').replace(/\/+$/, '');
+export const API_BASE_URL = (RAW_API_BASE || 'https://bhajansankara.onrender.com').replace(/\/+$/, '');
 const BOOTSTRAP_CACHE_KEY = 'bhajansankara_bootstrap_cache_v1';
+export const REQUEST_TIMEOUT_MS = 25000;
+export const COLD_START_MESSAGE =
+  'Waking up Bhajan Sankara server... Please wait a few seconds and tap Retry.';
 
 export const EMPTY_BOOTSTRAP_DATA: BootstrapData = {
   db_mode: 'connecting',
@@ -77,39 +80,60 @@ export function writeCachedBootstrap(data: BootstrapData): void {
   }
 }
 
+function isAbortLikeError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof DOMException && err.name === 'AbortError') return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /abort/i.test(msg);
+}
+
 async function requestJson<T>(path: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(apiUrl(path), {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options?.headers || {}),
-    },
-  });
-  const contentType = res.headers.get('content-type') || '';
-  const text = await res.text();
-  let parsed: unknown = null;
-  if (text) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = null;
+  const controller = options?.signal ? null : new AbortController();
+  const timer = controller
+    ? window.setTimeout(() => controller.abort(new Error(COLD_START_MESSAGE)), REQUEST_TIMEOUT_MS)
+    : null;
+  try {
+    const res = await fetch(apiUrl(path), {
+      ...options,
+      signal: options?.signal ?? controller?.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(options?.headers || {}),
+      },
+    });
+    const contentType = res.headers.get('content-type') || '';
+    const text = await res.text();
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
     }
+    if (!res.ok) {
+      const errObj = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+      const msg =
+        (errObj && String(errObj.detail || errObj.error || '')) || `Request failed (${res.status})`;
+      throw new Error(msg);
+    }
+    if (
+      parsed === null ||
+      (!contentType.includes('application/json') &&
+        !text.trim().startsWith('{') &&
+        !text.trim().startsWith('['))
+    ) {
+      throw new Error('Invalid JSON response from server');
+    }
+    return parsed as T;
+  } catch (err) {
+    if (isAbortLikeError(err)) {
+      throw new Error(COLD_START_MESSAGE);
+    }
+    throw err;
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
   }
-  if (!res.ok) {
-    const errObj = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
-    const msg =
-      (errObj && String(errObj.detail || errObj.error || '')) || `Request failed (${res.status})`;
-    throw new Error(msg);
-  }
-  if (
-    parsed === null ||
-    (!contentType.includes('application/json') &&
-      !text.trim().startsWith('{') &&
-      !text.trim().startsWith('['))
-  ) {
-    throw new Error('Invalid JSON response from server');
-  }
-  return parsed as T;
 }
 
 function bearerHeader(token: string): Record<string, string> {
@@ -118,18 +142,10 @@ function bearerHeader(token: string): Record<string, string> {
 
 export const api = {
   getBootstrap: async (): Promise<BootstrapData> => {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 6000);
-    try {
-      const raw = await requestJson<Partial<BootstrapData>>('/api/bootstrap', {
-        signal: controller.signal,
-      });
-      const normalized = normalizeBootstrapData(raw);
-      writeCachedBootstrap(normalized);
-      return normalized;
-    } finally {
-      window.clearTimeout(timer);
-    }
+    const raw = await requestJson<Partial<BootstrapData>>('/api/bootstrap');
+    const normalized = normalizeBootstrapData(raw);
+    writeCachedBootstrap(normalized);
+    return normalized;
   },
 
   createRequest: (payload: {
