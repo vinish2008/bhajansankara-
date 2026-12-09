@@ -1,17 +1,17 @@
 """
-Bhajan Sankara — Automated Multipart SMTP Approval Emailer
-Sends formatted HTML card + Plain Text fallback email on Administrator Approval.
-Gracefully skips/logs if SMTP credentials are not configured in .env.
+Bhajan Sankara — Automated Transactional Approval Emailer (Brevo HTTPS API)
+Sends formatted HTML card + Plain Text fallback email on Administrator Approval
+over HTTPS (port 443), compatible with Render's free tier where port 587 is blocked.
 """
 
 from __future__ import annotations
 
 import html
+import json
 import logging
 import os
-import smtplib
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,9 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT_DIR / ".env")
 
 logger = logging.getLogger("bhajansankara.mailer")
+
+BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
+SENDER_IDENTITY = {"name": "Bhajan Sankara", "email": "bhajansankara@gmail.com"}
 
 
 def build_approval_email_bodies(
@@ -116,14 +119,9 @@ def send_approval_email(
         admin_note=admin_note,
     )
 
-    smtp_host = os.getenv("SMTP_HOST", "").strip()
-    smtp_port = int(os.getenv("SMTP_PORT", "587") or "587")
-    smtp_user = os.getenv("SMTP_USER", "").strip()
-    smtp_password = os.getenv("SMTP_PASSWORD", "").strip()
-    smtp_from = os.getenv("SMTP_FROM", "").strip() or smtp_user or "no-reply@bhajansankara.org"
-
-    if not smtp_host or not smtp_user or not smtp_password:
-        detail = "SMTP credentials (SMTP_HOST/SMTP_USER/SMTP_PASSWORD) not configured in .env; logged without sending."
+    brevo_api_key = os.getenv("BREVO_API_KEY", "").strip()
+    if not brevo_api_key:
+        detail = "BREVO_API_KEY not configured in environment; logged without sending."
         logger.info("Approval email skipped for %s (%s): %s", recipient_email, request_code, detail)
         return {
             "sent": False,
@@ -132,32 +130,56 @@ def send_approval_email(
             "error_detail": detail,
         }
 
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = subject
-    msg["From"] = smtp_from
-    msg["To"] = recipient_email
-    msg.attach(MIMEText(plain_text, "plain", "utf-8"))
-    msg.attach(MIMEText(html_body, "html", "utf-8"))
+    payload = {
+        "sender": SENDER_IDENTITY,
+        "to": [{"email": recipient_email, "name": requester_name}],
+        "subject": subject,
+        "htmlContent": html_body,
+        "textContent": plain_text,
+    }
+    body_bytes = json.dumps(payload).encode("utf-8")
+
+    req = urllib.request.Request(
+        BREVO_API_URL,
+        data=body_bytes,
+        method="POST",
+        headers={
+            "api-key": brevo_api_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+    )
 
     try:
-        if smtp_port == 465:
-            with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=12) as server:
-                server.login(smtp_user, smtp_password)
-                server.send_message(msg)
-        else:
-            with smtplib.SMTP(smtp_host, smtp_port, timeout=12) as server:
-                server.starttls()
-                server.login(smtp_user, smtp_password)
-                server.send_message(msg)
-        logger.info("Approval email sent to %s (%s)", recipient_email, request_code)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status in (200, 201):
+                logger.info("Approval email sent via Brevo API to %s (%s)", recipient_email, request_code)
+                return {
+                    "sent": True,
+                    "smtp_status": "sent",
+                    "subject": subject,
+                    "error_detail": "",
+                }
+            detail = f"Unexpected Brevo HTTP status: {resp.status}"
+            logger.warning("Brevo send returned unexpected status for %s: %s", recipient_email, detail)
+            return {
+                "sent": False,
+                "smtp_status": "failed",
+                "subject": subject,
+                "error_detail": detail,
+            }
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace").strip()
+        detail = f"HTTP {exc.code}: {err_body}" if err_body else f"HTTP {exc.code}"
+        logger.warning("Brevo API HTTP error for %s: %s", recipient_email, detail)
         return {
-            "sent": True,
-            "smtp_status": "sent",
+            "sent": False,
+            "smtp_status": "failed",
             "subject": subject,
-            "error_detail": "",
+            "error_detail": detail,
         }
     except Exception as exc:
-        logger.warning("SMTP send failed for %s: %s", recipient_email, exc)
+        logger.warning("Brevo API send failed for %s: %s", recipient_email, exc)
         return {
             "sent": False,
             "smtp_status": "failed",
