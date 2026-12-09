@@ -64,6 +64,20 @@ CREATE TABLE IF NOT EXISTS gallery (
     description TEXT,
     image_url TEXT,
     video_url TEXT,
+    media_type VARCHAR(20) NOT NULL DEFAULT 'photo',
+    is_visible BOOLEAN NOT NULL DEFAULT TRUE,
+    is_featured BOOLEAN NOT NULL DEFAULT FALSE,
+    display_order INT NOT NULL DEFAULT 0,
+    created_at TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS gallery_media (
+    id SERIAL PRIMARY KEY,
+    gallery_id INT UNIQUE REFERENCES gallery(id) ON DELETE CASCADE,
+    mime_type VARCHAR(100) NOT NULL,
+    file_name TEXT NOT NULL,
+    file_size INT NOT NULL,
+    data BYTEA NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
 

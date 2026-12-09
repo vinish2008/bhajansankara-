@@ -66,6 +66,10 @@ export interface GalleryItem {
   description: string;
   image_url: string;
   video_url: string;
+  media_type?: 'photo' | 'video';
+  is_visible?: boolean;
+  is_featured?: boolean;
+  display_order?: number;
   created_at: string;
 }
 

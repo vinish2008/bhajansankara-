@@ -36,6 +36,7 @@ export function resolveAssetUrl(
   fallback = './assets/mahaperiyava-blessing.png'
 ): string {
   if (!url) return fallback;
+  if (url.startsWith('/api/')) return apiUrl(url);
   if (url.startsWith('/assets/')) return `.${url}`;
   if (url.startsWith('/media/')) return `.${url}`;
   return url;
@@ -243,6 +244,13 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  listGallery: (options?: { includeHidden?: boolean; code?: string }) => {
+    const inc = options?.includeHidden ? '?include_hidden=true' : '';
+    return requestJson<{ gallery: GalleryItem[] }>(`/api/gallery${inc}`, {
+      headers: options?.code ? { 'X-Team-Code': options.code } : undefined,
+    });
+  },
+
   createGallery: (payload: {
     code: string;
     title: string;
@@ -255,6 +263,70 @@ export const api = {
     requestJson<GalleryItem>('/api/gallery', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  uploadGalleryMedia: (
+    formData: FormData,
+    onProgress?: (percent: number) => void
+  ): Promise<GalleryItem> =>
+    new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', apiUrl('/api/gallery/upload'));
+      xhr.timeout = 120000;
+
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && onProgress) {
+          onProgress(Math.min(99, Math.round((evt.loaded / evt.total) * 100)));
+        }
+      };
+
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          if (onProgress) onProgress(100);
+          try {
+            resolve(JSON.parse(xhr.responseText) as GalleryItem);
+          } catch {
+            reject(new Error('Invalid JSON response from upload server'));
+          }
+          return;
+        }
+        try {
+          const err = JSON.parse(xhr.responseText) as { detail?: string; error?: string };
+          reject(new Error(err.detail || err.error || `Upload failed (${xhr.status})`));
+        } catch {
+          reject(new Error(`Upload failed (${xhr.status})`));
+        }
+      };
+
+      xhr.onerror = () => reject(new Error('Network error while uploading media. Check your connection.'));
+      xhr.ontimeout = () => reject(new Error(COLD_START_MESSAGE));
+      xhr.send(formData);
+    }),
+
+  updateGalleryItem: (
+    id: number,
+    payload: {
+      code: string;
+      title?: string;
+      category?: string;
+      location?: string;
+      date_label?: string;
+      songs?: string;
+      description?: string;
+      is_visible?: boolean;
+      is_featured?: boolean;
+      display_order?: number;
+    }
+  ) =>
+    requestJson<GalleryItem>(`/api/gallery/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteGalleryItem: (id: number, code: string) =>
+    requestJson<{ ok: boolean; deleted_id: number }>(`/api/gallery/${id}`, {
+      method: 'DELETE',
+      headers: { 'X-Team-Code': code },
     }),
 
   createLyric: (payload: {

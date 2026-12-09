@@ -332,6 +332,29 @@ def _row_to_slot(r: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _row_to_gallery(r: dict[str, Any]) -> dict[str, Any]:
+    row = _serialize_row(dict(r))
+    media_type = row.get("media_type") or "photo"
+    if media_type not in ("photo", "video"):
+        media_type = "photo"
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "category": row.get("category") or "Studio Recording",
+        "location": row.get("location") or "",
+        "date_label": row.get("date_label") or "",
+        "songs": row.get("songs") or "",
+        "description": row.get("description") or "",
+        "image_url": row.get("image_url") or "",
+        "video_url": row.get("video_url") or "",
+        "media_type": media_type,
+        "is_visible": bool(row.get("is_visible", True)),
+        "is_featured": bool(row.get("is_featured", False)),
+        "display_order": int(row.get("display_order") or 0),
+        "created_at": str(row.get("created_at") or ""),
+    }
+
+
 class PostgresRepository:
     mode = "postgresql"
 
@@ -352,6 +375,10 @@ class PostgresRepository:
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(ddl)
+                cur.execute("ALTER TABLE gallery ADD COLUMN IF NOT EXISTS media_type VARCHAR(20) NOT NULL DEFAULT 'photo'")
+                cur.execute("ALTER TABLE gallery ADD COLUMN IF NOT EXISTS is_visible BOOLEAN NOT NULL DEFAULT TRUE")
+                cur.execute("ALTER TABLE gallery ADD COLUMN IF NOT EXISTS is_featured BOOLEAN NOT NULL DEFAULT FALSE")
+                cur.execute("ALTER TABLE gallery ADD COLUMN IF NOT EXISTS display_order INT NOT NULL DEFAULT 0")
                 cur.execute("SELECT COUNT(*) AS c FROM requests")
                 if cur.fetchone()["c"] == 0:
                     seeds = _seed_payloads()
@@ -441,8 +468,10 @@ class PostgresRepository:
                 reqs = [_row_to_request(r) for r in cur.fetchall()]
                 cur.execute("SELECT * FROM events ORDER BY id DESC")
                 evts = [_serialize_row(dict(r)) for r in cur.fetchall()]
-                cur.execute("SELECT * FROM gallery ORDER BY id ASC")
-                gal = [_serialize_row(dict(r)) for r in cur.fetchall()]
+                cur.execute(
+                    "SELECT * FROM gallery WHERE is_visible = TRUE ORDER BY is_featured DESC, display_order ASC, id ASC"
+                )
+                gal = [_row_to_gallery(r) for r in cur.fetchall()]
                 cur.execute("SELECT * FROM lyrics ORDER BY id DESC")
                 lyr = [_serialize_row(dict(r)) for r in cur.fetchall()]
                 cur.execute("SELECT * FROM seva_ledger ORDER BY id DESC")
@@ -654,12 +683,157 @@ class PostgresRepository:
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "INSERT INTO gallery (title, category, location, date_label, songs, description, image_url, video_url) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING *",
-                    (payload["title"].strip(), (payload.get("category") or "Studio Recording").strip(), payload["location"].strip(), (payload.get("date_label") or "Dec 2026").strip(), (payload.get("songs") or "").strip(), (payload.get("description") or "").strip(), payload.get("image_url") or "/assets/mahaperiyava-blessing.png", payload.get("video_url") or "/assets/bgm.mp3"),
+                    """
+                    INSERT INTO gallery
+                      (title, category, location, date_label, songs, description, image_url, video_url,
+                       media_type, is_visible, is_featured, display_order)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (
+                        payload["title"].strip(),
+                        (payload.get("category") or "Studio Recording").strip(),
+                        payload["location"].strip(),
+                        (payload.get("date_label") or "Dec 2026").strip(),
+                        (payload.get("songs") or "").strip(),
+                        (payload.get("description") or "").strip(),
+                        payload.get("image_url") or "/assets/mahaperiyava-blessing.png",
+                        payload.get("video_url") or "/assets/bgm.mp3",
+                        payload.get("media_type") or "photo",
+                        bool(payload.get("is_visible", True)),
+                        bool(payload.get("is_featured", False)),
+                        int(payload.get("display_order") or 0),
+                    ),
                 )
-                row = _serialize_row(dict(cur.fetchone()))
+                row = _row_to_gallery(cur.fetchone())
             conn.commit()
         return row
+
+    def list_gallery(self, include_hidden: bool = False) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                if include_hidden:
+                    cur.execute("SELECT * FROM gallery ORDER BY is_featured DESC, display_order ASC, id DESC")
+                else:
+                    cur.execute(
+                        "SELECT * FROM gallery WHERE is_visible = TRUE ORDER BY is_featured DESC, display_order ASC, id ASC"
+                    )
+                return [_row_to_gallery(r) for r in cur.fetchall()]
+
+    def create_gallery_upload(
+        self,
+        payload: dict[str, Any],
+        file_bytes: bytes,
+        mime_type: str,
+        file_name: str,
+    ) -> dict[str, Any]:
+        media_type = "video" if (payload.get("media_type") == "video" or mime_type.startswith("video/")) else "photo"
+        with self._connect() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO gallery
+                          (title, category, location, date_label, songs, description, image_url, video_url,
+                           media_type, is_visible, is_featured, display_order)
+                        VALUES (%s, %s, %s, %s, %s, %s, '', '', %s, %s, %s, %s)
+                        RETURNING id
+                        """,
+                        (
+                            payload["title"].strip(),
+                            (payload.get("category") or "Studio Recording").strip(),
+                            (payload.get("location") or "Chennai").strip(),
+                            (payload.get("date_label") or "Dec 2026").strip(),
+                            (payload.get("songs") or "").strip(),
+                            (payload.get("description") or "").strip(),
+                            media_type,
+                            bool(payload.get("is_visible", True)),
+                            bool(payload.get("is_featured", False)),
+                            int(payload.get("display_order") or 0),
+                        ),
+                    )
+                    gid = cur.fetchone()["id"]
+                    media_url = f"/api/gallery/media/{gid}"
+                    image_url = media_url if media_type == "photo" else ""
+                    video_url = media_url if media_type == "video" else ""
+                    cur.execute(
+                        "UPDATE gallery SET image_url = %s, video_url = %s WHERE id = %s RETURNING *",
+                        (image_url, video_url, gid),
+                    )
+                    created = _row_to_gallery(cur.fetchone())
+                    cur.execute(
+                        """
+                        INSERT INTO gallery_media (gallery_id, mime_type, file_name, file_size, data)
+                        VALUES (%s, %s, %s, %s, %s)
+                        """,
+                        (gid, mime_type, file_name, len(file_bytes), file_bytes),
+                    )
+        return created
+
+    def get_gallery_media(self, gallery_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT mime_type, file_name, file_size, data FROM gallery_media WHERE gallery_id = %s",
+                    (gallery_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+                return {
+                    "mime_type": row["mime_type"],
+                    "file_name": row["file_name"],
+                    "file_size": int(row["file_size"]),
+                    "data": bytes(row["data"]),
+                }
+
+    def update_gallery(self, gallery_id: int, patch: dict[str, Any]) -> dict[str, Any]:
+        allowed = (
+            "title",
+            "category",
+            "location",
+            "date_label",
+            "songs",
+            "description",
+            "is_visible",
+            "is_featured",
+            "display_order",
+        )
+        sets: list[str] = []
+        vals: list[Any] = []
+        for field in allowed:
+            if field in patch and patch[field] is not None:
+                val = patch[field]
+                if isinstance(val, str):
+                    val = val.strip()
+                sets.append(f"{field} = %s")
+                vals.append(val)
+        if not sets:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM gallery WHERE id = %s", (gallery_id,))
+                    row = cur.fetchone()
+                    if not row:
+                        raise NotFoundError("Gallery item not found")
+                    return _row_to_gallery(row)
+        vals.append(gallery_id)
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"UPDATE gallery SET {', '.join(sets)} WHERE id = %s RETURNING *", tuple(vals))
+                row = cur.fetchone()
+                if not row:
+                    raise NotFoundError("Gallery item not found")
+                updated = _row_to_gallery(row)
+            conn.commit()
+        return updated
+
+    def delete_gallery(self, gallery_id: int) -> None:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM gallery WHERE id = %s RETURNING id", (gallery_id,))
+                if not cur.fetchone():
+                    raise NotFoundError("Gallery item not found")
+            conn.commit()
 
     def create_lyric(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._connect() as conn:
@@ -766,6 +940,19 @@ class SqliteDevRepository:
                     description TEXT,
                     image_url TEXT,
                     video_url TEXT,
+                    media_type TEXT NOT NULL DEFAULT 'photo',
+                    is_visible INTEGER NOT NULL DEFAULT 1,
+                    is_featured INTEGER NOT NULL DEFAULT 0,
+                    display_order INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS gallery_media (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    gallery_id INTEGER UNIQUE REFERENCES gallery(id) ON DELETE CASCADE,
+                    mime_type TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    file_size INTEGER NOT NULL,
+                    data BLOB NOT NULL,
                     created_at TEXT DEFAULT CURRENT_TIMESTAMP
                 );
                 CREATE TABLE IF NOT EXISTS lyrics (
@@ -789,6 +976,16 @@ class SqliteDevRepository:
                 );
                 """
             )
+            conn.execute("PRAGMA foreign_keys = ON")
+            existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(gallery)").fetchall()}
+            if "media_type" not in existing_cols:
+                conn.execute("ALTER TABLE gallery ADD COLUMN media_type TEXT NOT NULL DEFAULT 'photo'")
+            if "is_visible" not in existing_cols:
+                conn.execute("ALTER TABLE gallery ADD COLUMN is_visible INTEGER NOT NULL DEFAULT 1")
+            if "is_featured" not in existing_cols:
+                conn.execute("ALTER TABLE gallery ADD COLUMN is_featured INTEGER NOT NULL DEFAULT 0")
+            if "display_order" not in existing_cols:
+                conn.execute("ALTER TABLE gallery ADD COLUMN display_order INTEGER NOT NULL DEFAULT 0")
             c = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
             if c == 0:
                 seeds = _seed_payloads()
@@ -863,7 +1060,12 @@ class SqliteDevRepository:
             slots = [_row_to_slot(dict(r)) for r in conn.execute("SELECT * FROM calendar_slots ORDER BY slot_date ASC, slot_time ASC").fetchall()]
             reqs = [_row_to_request(dict(r)) for r in conn.execute("SELECT * FROM requests ORDER BY id DESC").fetchall()]
             evts = [dict(r) for r in conn.execute("SELECT * FROM events ORDER BY id DESC").fetchall()]
-            gal = [dict(r) for r in conn.execute("SELECT * FROM gallery ORDER BY id ASC").fetchall()]
+            gal = [
+                _row_to_gallery(dict(r))
+                for r in conn.execute(
+                    "SELECT * FROM gallery WHERE is_visible = 1 ORDER BY is_featured DESC, display_order ASC, id ASC"
+                ).fetchall()
+            ]
             lyr = [dict(r) for r in conn.execute("SELECT * FROM lyrics ORDER BY id DESC").fetchall()]
             seva = [{**dict(r), "amount": float(r["amount"])} for r in conn.execute("SELECT * FROM seva_ledger ORDER BY id DESC").fetchall()]
         return {
@@ -1032,11 +1234,136 @@ class SqliteDevRepository:
     def create_gallery(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._connect() as conn:
             cur = conn.execute(
-                "INSERT INTO gallery (title, category, location, date_label, songs, description, image_url, video_url) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (payload["title"].strip(), (payload.get("category") or "Studio Recording").strip(), payload["location"].strip(), (payload.get("date_label") or "Dec 2026").strip(), (payload.get("songs") or "").strip(), (payload.get("description") or "").strip(), payload.get("image_url") or "/assets/mahaperiyava-blessing.png", payload.get("video_url") or "/assets/bgm.mp3"),
+                """
+                INSERT INTO gallery
+                  (title, category, location, date_label, songs, description, image_url, video_url,
+                   media_type, is_visible, is_featured, display_order)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    payload["title"].strip(),
+                    (payload.get("category") or "Studio Recording").strip(),
+                    payload["location"].strip(),
+                    (payload.get("date_label") or "Dec 2026").strip(),
+                    (payload.get("songs") or "").strip(),
+                    (payload.get("description") or "").strip(),
+                    payload.get("image_url") or "/assets/mahaperiyava-blessing.png",
+                    payload.get("video_url") or "/assets/bgm.mp3",
+                    payload.get("media_type") or "photo",
+                    1 if payload.get("is_visible", True) else 0,
+                    1 if payload.get("is_featured", False) else 0,
+                    int(payload.get("display_order") or 0),
+                ),
             )
             conn.commit()
-            return dict(conn.execute("SELECT * FROM gallery WHERE id = ?", (cur.lastrowid,)).fetchone())
+            return _row_to_gallery(dict(conn.execute("SELECT * FROM gallery WHERE id = ?", (cur.lastrowid,)).fetchone()))
+
+    def list_gallery(self, include_hidden: bool = False) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if include_hidden:
+                rows = conn.execute("SELECT * FROM gallery ORDER BY is_featured DESC, display_order ASC, id DESC").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM gallery WHERE is_visible = 1 ORDER BY is_featured DESC, display_order ASC, id ASC"
+                ).fetchall()
+            return [_row_to_gallery(dict(r)) for r in rows]
+
+    def create_gallery_upload(
+        self,
+        payload: dict[str, Any],
+        file_bytes: bytes,
+        mime_type: str,
+        file_name: str,
+    ) -> dict[str, Any]:
+        media_type = "video" if (payload.get("media_type") == "video" or mime_type.startswith("video/")) else "photo"
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO gallery
+                  (title, category, location, date_label, songs, description, image_url, video_url,
+                   media_type, is_visible, is_featured, display_order)
+                VALUES (?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?)
+                """,
+                (
+                    payload["title"].strip(),
+                    (payload.get("category") or "Studio Recording").strip(),
+                    (payload.get("location") or "Chennai").strip(),
+                    (payload.get("date_label") or "Dec 2026").strip(),
+                    (payload.get("songs") or "").strip(),
+                    (payload.get("description") or "").strip(),
+                    media_type,
+                    1 if payload.get("is_visible", True) else 0,
+                    1 if payload.get("is_featured", False) else 0,
+                    int(payload.get("display_order") or 0),
+                ),
+            )
+            gid = cur.lastrowid
+            media_url = f"/api/gallery/media/{gid}"
+            image_url = media_url if media_type == "photo" else ""
+            video_url = media_url if media_type == "video" else ""
+            conn.execute("UPDATE gallery SET image_url = ?, video_url = ? WHERE id = ?", (image_url, video_url, gid))
+            conn.execute(
+                "INSERT INTO gallery_media (gallery_id, mime_type, file_name, file_size, data) VALUES (?, ?, ?, ?, ?)",
+                (gid, mime_type, file_name, len(file_bytes), file_bytes),
+            )
+            conn.commit()
+            return _row_to_gallery(dict(conn.execute("SELECT * FROM gallery WHERE id = ?", (gid,)).fetchone()))
+
+    def get_gallery_media(self, gallery_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT mime_type, file_name, file_size, data FROM gallery_media WHERE gallery_id = ?",
+                (gallery_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "mime_type": row["mime_type"],
+                "file_name": row["file_name"],
+                "file_size": int(row["file_size"]),
+                "data": bytes(row["data"]),
+            }
+
+    def update_gallery(self, gallery_id: int, patch: dict[str, Any]) -> dict[str, Any]:
+        allowed = (
+            "title",
+            "category",
+            "location",
+            "date_label",
+            "songs",
+            "description",
+            "is_visible",
+            "is_featured",
+            "display_order",
+        )
+        sets: list[str] = []
+        vals: list[Any] = []
+        for field in allowed:
+            if field in patch and patch[field] is not None:
+                val = patch[field]
+                if isinstance(val, bool):
+                    val = 1 if val else 0
+                elif isinstance(val, str):
+                    val = val.strip()
+                sets.append(f"{field} = ?")
+                vals.append(val)
+        with self._connect() as conn:
+            if not conn.execute("SELECT id FROM gallery WHERE id = ?", (gallery_id,)).fetchone():
+                raise NotFoundError("Gallery item not found")
+            if sets:
+                vals.append(gallery_id)
+                conn.execute(f"UPDATE gallery SET {', '.join(sets)} WHERE id = ?", tuple(vals))
+                conn.commit()
+            return _row_to_gallery(dict(conn.execute("SELECT * FROM gallery WHERE id = ?", (gallery_id,)).fetchone()))
+
+    def delete_gallery(self, gallery_id: int) -> None:
+        with self._connect() as conn:
+            conn.execute("PRAGMA foreign_keys = ON")
+            cur = conn.execute("DELETE FROM gallery WHERE id = ?", (gallery_id,))
+            if cur.rowcount == 0:
+                raise NotFoundError("Gallery item not found")
+            conn.execute("DELETE FROM gallery_media WHERE gallery_id = ?", (gallery_id,))
+            conn.commit()
 
     def create_lyric(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._connect() as conn:

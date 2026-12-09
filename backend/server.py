@@ -11,12 +11,13 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import mimetypes
 import os
 import secrets
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
@@ -152,6 +153,23 @@ class TeamGalleryCreate(BaseModel):
     description: str = ""
     image_url: str = "/assets/mahaperiyava-blessing.png"
     video_url: str = "/assets/bgm.mp3"
+    media_type: str = "photo"
+    is_visible: bool = True
+    is_featured: bool = False
+    display_order: int = 0
+
+
+class TeamGalleryUpdate(BaseModel):
+    code: str = ""
+    title: str | None = None
+    category: str | None = None
+    location: str | None = None
+    date_label: str | None = None
+    songs: str | None = None
+    description: str | None = None
+    is_visible: bool | None = None
+    is_featured: bool | None = None
+    display_order: int | None = None
 
 
 class TeamLyricCreate(BaseModel):
@@ -338,12 +356,160 @@ async def api_create_event(body: TeamEventCreate, authorization: str | None = He
     return created
 
 
+MAX_GALLERY_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB limit
+
+
+@app.get("/api/gallery")
+def api_list_gallery(
+    include_hidden: bool = Query(default=False),
+    authorization: str | None = Header(default=None),
+    x_team_code: str = Header(default=""),
+):
+    if include_hidden:
+        _authorize_team_or_bearer(x_team_code, authorization)
+    return {"gallery": get_repo().list_gallery(include_hidden=include_hidden)}
+
+
 @app.post("/api/gallery", status_code=201)
 async def api_create_gallery(body: TeamGalleryCreate, authorization: str | None = Header(default=None)):
     _authorize_team_or_bearer(body.code, authorization)
     created = get_repo().create_gallery(body.model_dump())
     await broadcast_sync("gallery_created")
     return created
+
+
+@app.post("/api/gallery/upload", status_code=201)
+async def api_upload_gallery_media(
+    file: UploadFile = File(...),
+    code: str = Form(default=""),
+    title: str = Form(default=""),
+    category: str = Form(default="Maha Periyava Anusham"),
+    location: str = Form(default="Chennai"),
+    date_label: str = Form(default="Dec 2026"),
+    songs: str = Form(default=""),
+    description: str = Form(default=""),
+    is_visible: bool = Form(default=True),
+    is_featured: bool = Form(default=False),
+    display_order: int = Form(default=0),
+    authorization: str | None = Header(default=None),
+):
+    _authorize_team_or_bearer(code, authorization)
+
+    raw_name = (file.filename or "upload.bin").strip()
+    guessed_mime, _ = mimetypes.guess_type(raw_name)
+    mime_type = (file.content_type or guessed_mime or "").lower().strip()
+    ext = os.path.splitext(raw_name)[1].lower()
+    is_video = mime_type.startswith("video/") or ext in (".mp4", ".mov", ".webm", ".m4v", ".3gp")
+    is_image = mime_type.startswith("image/") or ext in (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif")
+
+    if not (is_video or is_image):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file type. Please upload JPG/PNG/WEBP photos or MP4/MOV/WEBM videos.",
+        )
+
+    if not mime_type or mime_type == "application/octet-stream":
+        mime_type = guessed_mime or ("video/mp4" if is_video else "image/jpeg")
+
+    file_bytes = await file.read(MAX_GALLERY_UPLOAD_BYTES + 1)
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(file_bytes) > MAX_GALLERY_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="File exceeds 25 MB upload limit. Please trim or compress the video.",
+        )
+
+    resolved_title = title.strip() or os.path.splitext(raw_name)[0].replace("_", " ").replace("-", " ").strip() or "Bhajan Sankara Moment"
+    created = get_repo().create_gallery_upload(
+        payload={
+            "title": resolved_title,
+            "category": category,
+            "location": location,
+            "date_label": date_label,
+            "songs": songs,
+            "description": description,
+            "media_type": "video" if is_video else "photo",
+            "is_visible": is_visible,
+            "is_featured": is_featured,
+            "display_order": display_order,
+        },
+        file_bytes=file_bytes,
+        mime_type=mime_type,
+        file_name=raw_name,
+    )
+    await broadcast_sync("gallery_uploaded")
+    return created
+
+
+@app.api_route("/api/gallery/media/{gallery_id}", methods=["GET", "HEAD"])
+def api_get_gallery_media(gallery_id: int, request: Request):
+    media = get_repo().get_gallery_media(gallery_id)
+    if not media:
+        raise HTTPException(status_code=404, detail="Media file not found")
+
+    data = media["data"]
+    total = len(data)
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=31536000",
+        "Content-Disposition": f'inline; filename="{media["file_name"]}"',
+    }
+
+    if request.method == "HEAD":
+        headers["Content-Length"] = str(total)
+        return Response(status_code=200, media_type=media["mime_type"], headers=headers)
+
+    range_header = request.headers.get("range")
+    if range_header and range_header.startswith("bytes="):
+        spec = range_header[6:].split(",")[0].strip()
+        start_s, _, end_s = spec.partition("-")
+        try:
+            start = int(start_s) if start_s else 0
+            end = int(end_s) if end_s else total - 1
+            start = max(0, min(start, total - 1))
+            end = max(start, min(end, total - 1))
+            chunk = data[start : end + 1]
+            headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+            headers["Content-Length"] = str(len(chunk))
+            return Response(content=chunk, status_code=206, media_type=media["mime_type"], headers=headers)
+        except ValueError:
+            pass
+
+    headers["Content-Length"] = str(total)
+    return Response(content=data, status_code=200, media_type=media["mime_type"], headers=headers)
+
+
+@app.patch("/api/gallery/{gallery_id}")
+async def api_update_gallery(
+    gallery_id: int,
+    body: TeamGalleryUpdate,
+    authorization: str | None = Header(default=None),
+):
+    _authorize_team_or_bearer(body.code, authorization)
+    patch = body.model_dump(exclude={"code"}, exclude_none=True)
+    try:
+        updated = get_repo().update_gallery(gallery_id, patch)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await broadcast_sync("gallery_updated")
+    return updated
+
+
+@app.delete("/api/gallery/{gallery_id}")
+async def api_delete_gallery(
+    gallery_id: int,
+    code: str = Query(default=""),
+    x_team_code: str = Header(default=""),
+    authorization: str | None = Header(default=None),
+):
+    _authorize_team_or_bearer(code or x_team_code, authorization)
+    try:
+        get_repo().delete_gallery(gallery_id)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await broadcast_sync("gallery_deleted")
+    return {"ok": True, "deleted_id": gallery_id}
 
 
 @app.post("/api/lyrics", status_code=201)
