@@ -16,6 +16,8 @@ import os
 import secrets
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
@@ -32,10 +34,14 @@ from backend.db import (
     export_ledger_csv,
     get_owner_pin,
 )
-from backend.mailer import send_approval_email
+from backend.mailer import send_approval_email, send_seva_thankyou_email
 
 DIST_DIR = ROOT_DIR / "dist"
 ASSETS_DIR = ROOT_DIR / "assets"
+UPLOAD_DIR = ROOT_DIR / "backend" / "uploads" / "gallery"
+UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming chunks
+MAX_GALLERY_UPLOAD_BYTES = 500 * 1024 * 1024  # 500 MB limit
+DB_BLOB_MAX_BYTES = 15 * 1024 * 1024  # Persist <= 15 MB directly in PostgreSQL BYTEA
 
 subscribers: set[asyncio.Queue[str]] = set()
 admin_sessions: dict[str, float] = {}  # token -> expiry timestamp
@@ -184,6 +190,7 @@ class SevaCreate(BaseModel):
     category: str
     amount: float = Field(..., gt=0)
     donor_name: str
+    donor_email: str = ""
     phone: str
     sankalpam: str = ""
     upi_txn_id: str
@@ -252,8 +259,9 @@ async def api_complete_payment(req_id: int, body: PaymentCompleteBody):
 @app.post("/api/seva", status_code=201)
 async def api_create_seva(body: SevaCreate):
     created = get_repo().create_seva(body.model_dump())
+    email_result = send_seva_thankyou_email(created)
     await broadcast_sync("seva_created")
-    return created
+    return {**created, "email": email_result}
 
 
 # ---------------------------------------------------------------------------
@@ -356,7 +364,31 @@ async def api_create_event(body: TeamEventCreate, authorization: str | None = He
     return created
 
 
-MAX_GALLERY_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB limit
+def _iter_file_range(path: Path, start: int, length: int, chunk_size: int = UPLOAD_CHUNK_BYTES):
+    with open(path, "rb") as fh:
+        fh.seek(start)
+        remaining = length
+        while remaining > 0:
+            chunk = fh.read(min(chunk_size, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+
+
+def _parse_range_header(range_header: str | None, total: int) -> tuple[int, int] | None:
+    if not range_header or not range_header.startswith("bytes=") or total <= 0:
+        return None
+    spec = range_header[6:].split(",")[0].strip()
+    start_s, _, end_s = spec.partition("-")
+    try:
+        start = int(start_s) if start_s else 0
+        end = int(end_s) if end_s else total - 1
+        start = max(0, min(start, total - 1))
+        end = max(start, min(end, total - 1))
+        return start, end
+    except ValueError:
+        return None
 
 
 @app.get("/api/gallery")
@@ -411,33 +443,61 @@ async def api_upload_gallery_media(
     if not mime_type or mime_type == "application/octet-stream":
         mime_type = guessed_mime or ("video/mp4" if is_video else "image/jpeg")
 
-    file_bytes = await file.read(MAX_GALLERY_UPLOAD_BYTES + 1)
-    if not file_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    if len(file_bytes) > MAX_GALLERY_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail="File exceeds 25 MB upload limit. Please trim or compress the video.",
-        )
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    safe_ext = ext if ext and len(ext) <= 10 and ext.startswith(".") else (".mp4" if is_video else ".jpg")
+    dest_path = UPLOAD_DIR / f"{uuid4().hex}{safe_ext}"
+    total_bytes = 0
+    try:
+        with open(dest_path, "wb") as out_file:
+            while chunk := await file.read(UPLOAD_CHUNK_BYTES):
+                total_bytes += len(chunk)
+                if total_bytes > MAX_GALLERY_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="File exceeds 500 MB upload limit. Please trim or compress the video.",
+                    )
+                out_file.write(chunk)
+        if total_bytes == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    except Exception:
+        dest_path.unlink(missing_ok=True)
+        raise
+    finally:
+        await file.close()
+
+    if total_bytes <= DB_BLOB_MAX_BYTES:
+        file_bytes = dest_path.read_bytes()
+        dest_path.unlink(missing_ok=True)
+        stored_file_path = ""
+    else:
+        file_bytes = b""
+        stored_file_path = str(dest_path)
 
     resolved_title = title.strip() or os.path.splitext(raw_name)[0].replace("_", " ").replace("-", " ").strip() or "Bhajan Sankara Moment"
-    created = get_repo().create_gallery_upload(
-        payload={
-            "title": resolved_title,
-            "category": category,
-            "location": location,
-            "date_label": date_label,
-            "songs": songs,
-            "description": description,
-            "media_type": "video" if is_video else "photo",
-            "is_visible": is_visible,
-            "is_featured": is_featured,
-            "display_order": display_order,
-        },
-        file_bytes=file_bytes,
-        mime_type=mime_type,
-        file_name=raw_name,
-    )
+    try:
+        created = get_repo().create_gallery_upload(
+            payload={
+                "title": resolved_title,
+                "category": category,
+                "location": location,
+                "date_label": date_label,
+                "songs": songs,
+                "description": description,
+                "media_type": "video" if is_video else "photo",
+                "is_visible": is_visible,
+                "is_featured": is_featured,
+                "display_order": display_order,
+            },
+            file_bytes=file_bytes,
+            mime_type=mime_type,
+            file_name=raw_name,
+            file_path=stored_file_path,
+            file_size=total_bytes,
+        )
+    except Exception:
+        if stored_file_path:
+            Path(stored_file_path).unlink(missing_ok=True)
+        raise
     await broadcast_sync("gallery_uploaded")
     return created
 
@@ -448,8 +508,14 @@ def api_get_gallery_media(gallery_id: int, request: Request):
     if not media:
         raise HTTPException(status_code=404, detail="Media file not found")
 
-    data = media["data"]
-    total = len(data)
+    disk_path_str = media.get("file_path") or ""
+    disk_path = Path(disk_path_str) if disk_path_str else None
+    has_disk_file = bool(disk_path and disk_path.is_file())
+    data = b"" if has_disk_file else (media.get("data") or b"")
+    total = disk_path.stat().st_size if has_disk_file else len(data)
+    if total <= 0:
+        raise HTTPException(status_code=404, detail="Media file not found")
+
     headers = {
         "Accept-Ranges": "bytes",
         "Cache-Control": "public, max-age=31536000",
@@ -460,23 +526,29 @@ def api_get_gallery_media(gallery_id: int, request: Request):
         headers["Content-Length"] = str(total)
         return Response(status_code=200, media_type=media["mime_type"], headers=headers)
 
-    range_header = request.headers.get("range")
-    if range_header and range_header.startswith("bytes="):
-        spec = range_header[6:].split(",")[0].strip()
-        start_s, _, end_s = spec.partition("-")
-        try:
-            start = int(start_s) if start_s else 0
-            end = int(end_s) if end_s else total - 1
-            start = max(0, min(start, total - 1))
-            end = max(start, min(end, total - 1))
-            chunk = data[start : end + 1]
-            headers["Content-Range"] = f"bytes {start}-{end}/{total}"
-            headers["Content-Length"] = str(len(chunk))
-            return Response(content=chunk, status_code=206, media_type=media["mime_type"], headers=headers)
-        except ValueError:
-            pass
+    byte_range = _parse_range_header(request.headers.get("range"), total)
+    if byte_range:
+        start, end = byte_range
+        length = end - start + 1
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+        headers["Content-Length"] = str(length)
+        if has_disk_file:
+            return StreamingResponse(
+                _iter_file_range(disk_path, start, length),
+                status_code=206,
+                media_type=media["mime_type"],
+                headers=headers,
+            )
+        return Response(content=data[start : end + 1], status_code=206, media_type=media["mime_type"], headers=headers)
 
     headers["Content-Length"] = str(total)
+    if has_disk_file:
+        return StreamingResponse(
+            _iter_file_range(disk_path, 0, total),
+            status_code=200,
+            media_type=media["mime_type"],
+            headers=headers,
+        )
     return Response(content=data, status_code=200, media_type=media["mime_type"], headers=headers)
 
 

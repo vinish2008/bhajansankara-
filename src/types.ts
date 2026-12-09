@@ -88,11 +88,23 @@ export interface SevaRecord {
   category: string;
   amount: number;
   donor_name: string;
+  donor_email?: string;
   phone: string;
   sankalpam: string;
   upi_txn_id: string;
   created_at: string;
 }
+
+export interface SevaEmailStatus {
+  sent: boolean;
+  smtp_status: string;
+  subject: string;
+  error_detail: string;
+}
+
+export type SevaCreateResponse = SevaRecord & {
+  email?: SevaEmailStatus;
+};
 
 export interface BootstrapData {
   db_mode: string;

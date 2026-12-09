@@ -76,7 +76,8 @@ CREATE TABLE IF NOT EXISTS gallery_media (
     gallery_id INT UNIQUE REFERENCES gallery(id) ON DELETE CASCADE,
     mime_type VARCHAR(100) NOT NULL,
     file_name TEXT NOT NULL,
-    file_size INT NOT NULL,
+    file_size BIGINT NOT NULL,
+    file_path TEXT DEFAULT '',
     data BYTEA NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
@@ -96,6 +97,7 @@ CREATE TABLE IF NOT EXISTS seva_ledger (
     category TEXT NOT NULL,
     amount NUMERIC(10, 2) NOT NULL,
     donor_name TEXT NOT NULL,
+    donor_email TEXT DEFAULT '',
     phone VARCHAR(25) NOT NULL,
     sankalpam TEXT,
     upi_txn_id VARCHAR(100) NOT NULL,

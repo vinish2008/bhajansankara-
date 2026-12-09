@@ -1,4 +1,4 @@
-export const MAX_VIDEO_BYTES = 25 * 1024 * 1024; // 25 MB
+export const MAX_VIDEO_BYTES = 500 * 1024 * 1024; // 500 MB (450 MB+ HD video support)
 export const MAX_IMAGE_DIMENSION = 1600;
 export const IMAGE_JPEG_QUALITY = 0.82;
 

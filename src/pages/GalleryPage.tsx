@@ -159,14 +159,14 @@ export const GalleryPage: React.FC<GalleryPageProps> = ({
 
       if (video && rawFile.size > MAX_VIDEO_BYTES) {
         errors.push(
-          `${rawFile.name} (${formatBytes(rawFile.size)}) exceeds the 25 MB video upload limit.`
+          `${rawFile.name} (${formatBytes(rawFile.size)}) exceeds the 500 MB video upload limit.`
         );
         continue;
       }
 
       const processed = image ? await compressImageFile(rawFile) : rawFile;
       if (processed.size > MAX_VIDEO_BYTES) {
-        errors.push(`${rawFile.name} exceeds 25 MB limit after compression.`);
+        errors.push(`${rawFile.name} exceeds 500 MB limit after compression.`);
         continue;
       }
 
@@ -230,9 +230,14 @@ export const GalleryPage: React.FC<GalleryPageProps> = ({
         fd.append('is_featured', isFeatured ? 'true' : 'false');
         fd.append('display_order', String(i));
 
-        await api.uploadGalleryMedia(fd, (pct) => {
+        await api.uploadGalleryMedia(fd, (pct, loaded, total) => {
           const overall = Math.round(((i + pct / 100) / queued.length) * 100);
           setUploadProgress(overall);
+          if (typeof loaded === 'number' && typeof total === 'number' && total > 0) {
+            setUploadLabel(
+              `Uploading ${i + 1} of ${queued.length}: ${q.file.name} (${formatBytes(loaded)} / ${formatBytes(total)})`
+            );
+          }
         });
       }
 
@@ -494,7 +499,7 @@ export const GalleryPage: React.FC<GalleryPageProps> = ({
             {/* Native Mobile Photo & Video Picker */}
             <div className="form-field full">
               <label className="form-label" htmlFor="galleryFileInput">
-                Select Photos (JPG/PNG/WEBP) or Videos (MP4/MOV/WEBM, max 25 MB)
+                Select Photos (JPG/PNG/WEBP) or Videos (MP4/MOV/WEBM, max 500 MB)
               </label>
               <input
                 ref={fileInputRef}
@@ -513,7 +518,7 @@ export const GalleryPage: React.FC<GalleryPageProps> = ({
                 <Upload size={20} />
                 <span>Tap to Pick Photos / Videos from Phone Gallery or Camera</span>
                 <span style={{ fontSize: 11.5, color: 'var(--ink-muted)', fontWeight: 500 }}>
-                  Images auto-compress to 1600px (~82% quality) • Videos up to 25 MB
+                  Images auto-compress to 1600px (~82% quality) • Videos up to 500 MB (450 MB+ HD supported)
                 </span>
               </button>
             </div>

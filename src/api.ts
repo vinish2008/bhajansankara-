@@ -7,7 +7,7 @@ import type {
   GalleryItem,
   LyricItem,
   PublicRequestSummary,
-  SevaRecord,
+  SevaCreateResponse,
 } from './types';
 
 const RAW_API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
@@ -267,16 +267,16 @@ export const api = {
 
   uploadGalleryMedia: (
     formData: FormData,
-    onProgress?: (percent: number) => void
+    onProgress?: (percent: number, loadedBytes?: number, totalBytes?: number) => void
   ): Promise<GalleryItem> =>
     new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', apiUrl('/api/gallery/upload'));
-      xhr.timeout = 120000;
+      xhr.timeout = 30 * 60 * 1000; // 30 minutes for large 450 MB+ HD video uploads
 
       xhr.upload.onprogress = (evt) => {
         if (evt.lengthComputable && onProgress) {
-          onProgress(Math.min(99, Math.round((evt.loaded / evt.total) * 100)));
+          onProgress(Math.min(99, Math.round((evt.loaded / evt.total) * 100)), evt.loaded, evt.total);
         }
       };
 
@@ -345,11 +345,12 @@ export const api = {
     category: string;
     amount: number;
     donor_name: string;
+    donor_email?: string;
     phone: string;
     sankalpam: string;
     upi_txn_id: string;
   }) =>
-    requestJson<SevaRecord>('/api/seva', {
+    requestJson<SevaCreateResponse>('/api/seva', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

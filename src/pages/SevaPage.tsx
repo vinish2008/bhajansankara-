@@ -17,11 +17,21 @@ export const SevaPage: React.FC<SevaPageProps> = ({ lang, data, onBack, onRefres
   const [selectedFund, setSelectedFund] = useState('Annadhanam & Makkal Seva Sangam');
   const [amount, setAmount] = useState<number>(1116);
   const [donorName, setDonorName] = useState('');
+  const [donorEmail, setDonorEmail] = useState('');
   const [phone, setPhone] = useState('');
   const [gothram, setGothram] = useState('');
   const [nakshatram, setNakshatram] = useState('');
   const [purpose, setPurpose] = useState('');
   const [upiTxnId, setUpiTxnId] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [receiptBanner, setReceiptBanner] = useState<{
+    sevaCode: string;
+    amount: number;
+    donorName: string;
+    donorEmail: string;
+    emailSent: boolean;
+    smtpStatus: string;
+  } | null>(null);
 
   const sevaList = Array.isArray(data?.seva_ledger) ? data.seva_ledger : [];
   const sumFor = (cat: string) =>
@@ -44,28 +54,51 @@ export const SevaPage: React.FC<SevaPageProps> = ({ lang, data, onBack, onRefres
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
+    const submittedEmail = donorEmail.trim();
+    const submittedName = donorName.trim();
+    const submittedAmt = Number(amount);
     const sankalpam = `Gothram: ${gothram || 'Sri Kanchi Gothram'} • Nakshatram: ${
       nakshatram || 'Sarva Nakshatram'
     } • ${purpose || 'Loka Kshema & Sarva Mangalam'}`;
     try {
       const created = await api.createSeva({
         category: selectedFund,
-        amount,
-        donor_name: donorName,
+        amount: submittedAmt,
+        donor_name: submittedName,
+        donor_email: submittedEmail,
         phone,
         sankalpam,
         upi_txn_id: upiTxnId || `UPI-${Date.now().toString().slice(-8)}`,
       });
       setDonorName('');
+      setDonorEmail('');
       setPhone('');
       setGothram('');
       setNakshatram('');
       setPurpose('');
       setUpiTxnId('');
       await onRefresh();
-      onToast(`Seva ${created.seva_code} recorded in PostgreSQL Ledger!`);
+      const emailSent = Boolean(created.email?.sent);
+      const smtpStatus = created.email?.smtp_status || (submittedEmail ? 'queued' : 'skipped_no_email');
+      setReceiptBanner({
+        sevaCode: created.seva_code,
+        amount: submittedAmt,
+        donorName: submittedName,
+        donorEmail: submittedEmail,
+        emailSent,
+        smtpStatus,
+      });
+      if (emailSent && submittedEmail) {
+        onToast(`Seva ${created.seva_code} recorded & Thank-You greeting email sent to ${submittedEmail}!`);
+      } else {
+        onToast(`Seva ${created.seva_code} recorded in PostgreSQL Ledger!`);
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Unable to record seva');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -122,6 +155,25 @@ export const SevaPage: React.FC<SevaPageProps> = ({ lang, data, onBack, onRefres
             Selected Fund: <strong>{selectedFund}</strong>
           </p>
 
+          {receiptBanner && (
+            <div className="alert-banner alert-banner--success" style={{ marginBottom: 14 }} role="status">
+              <span>🙏</span>
+              <div>
+                <strong>
+                  Namaskaram {receiptBanner.donorName}! Seva {receiptBanner.sevaCode} (₹
+                  {receiptBanner.amount.toLocaleString('en-IN')}) recorded.
+                </strong>
+                <div style={{ fontSize: 12.5, marginTop: 2 }}>
+                  {receiptBanner.emailSent && receiptBanner.donorEmail
+                    ? `A formal Bhajan Sankara thank-you greeting email has been sent to ${receiptBanner.donorEmail}.`
+                    : receiptBanner.donorEmail
+                    ? `Recorded in ledger (Email status: ${receiptBanner.smtpStatus}).`
+                    : 'Recorded in the Bhajan Sankara Seva ledger with blessings of Sri Kanchi Mahaperiyava.'}
+                </div>
+              </div>
+            </div>
+          )}
+
           <form className="form-grid" onSubmit={handleSubmit}>
             <div className="form-field full">
               <span className="form-label">Select Amount (₹)</span>
@@ -163,6 +215,20 @@ export const SevaPage: React.FC<SevaPageProps> = ({ lang, data, onBack, onRefres
                 onChange={(e) => setDonorName(e.target.value)}
                 required
                 placeholder="e.g. Sri Subramanian"
+              />
+            </div>
+            <div className="form-field">
+              <label className="form-label" htmlFor="sevaEmail">
+                Email Address (for instant Thank-You greeting)
+              </label>
+              <input
+                id="sevaEmail"
+                type="email"
+                className="form-input"
+                value={donorEmail}
+                onChange={(e) => setDonorEmail(e.target.value)}
+                required
+                placeholder="devotee@example.com"
               />
             </div>
             <div className="form-field">
@@ -229,8 +295,8 @@ export const SevaPage: React.FC<SevaPageProps> = ({ lang, data, onBack, onRefres
               />
             </div>
             <div className="form-field full">
-              <button type="submit" className="btn-primary">
-                Record Seva &amp; Sankalpam
+              <button type="submit" className="btn-primary" disabled={submitting}>
+                {submitting ? 'Recording Seva & Sending Greeting...' : 'Record Seva & Sankalpam'}
               </button>
             </div>
           </form>

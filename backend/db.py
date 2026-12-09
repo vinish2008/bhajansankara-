@@ -379,6 +379,9 @@ class PostgresRepository:
                 cur.execute("ALTER TABLE gallery ADD COLUMN IF NOT EXISTS is_visible BOOLEAN NOT NULL DEFAULT TRUE")
                 cur.execute("ALTER TABLE gallery ADD COLUMN IF NOT EXISTS is_featured BOOLEAN NOT NULL DEFAULT FALSE")
                 cur.execute("ALTER TABLE gallery ADD COLUMN IF NOT EXISTS display_order INT NOT NULL DEFAULT 0")
+                cur.execute("ALTER TABLE gallery_media ALTER COLUMN file_size TYPE BIGINT")
+                cur.execute("ALTER TABLE gallery_media ADD COLUMN IF NOT EXISTS file_path TEXT DEFAULT ''")
+                cur.execute("ALTER TABLE seva_ledger ADD COLUMN IF NOT EXISTS donor_email TEXT DEFAULT ''")
                 cur.execute("SELECT COUNT(*) AS c FROM requests")
                 if cur.fetchone()["c"] == 0:
                     seeds = _seed_payloads()
@@ -726,8 +729,11 @@ class PostgresRepository:
         file_bytes: bytes,
         mime_type: str,
         file_name: str,
+        file_path: str = "",
+        file_size: int | None = None,
     ) -> dict[str, Any]:
         media_type = "video" if (payload.get("media_type") == "video" or mime_type.startswith("video/")) else "photo"
+        actual_size = int(file_size) if file_size is not None else len(file_bytes)
         with self._connect() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
@@ -763,10 +769,10 @@ class PostgresRepository:
                     created = _row_to_gallery(cur.fetchone())
                     cur.execute(
                         """
-                        INSERT INTO gallery_media (gallery_id, mime_type, file_name, file_size, data)
-                        VALUES (%s, %s, %s, %s, %s)
+                        INSERT INTO gallery_media (gallery_id, mime_type, file_name, file_size, file_path, data)
+                        VALUES (%s, %s, %s, %s, %s, %s)
                         """,
-                        (gid, mime_type, file_name, len(file_bytes), file_bytes),
+                        (gid, mime_type, file_name, actual_size, file_path, file_bytes),
                     )
         return created
 
@@ -774,7 +780,7 @@ class PostgresRepository:
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT mime_type, file_name, file_size, data FROM gallery_media WHERE gallery_id = %s",
+                    "SELECT mime_type, file_name, file_size, COALESCE(file_path, '') AS file_path, data FROM gallery_media WHERE gallery_id = %s",
                     (gallery_id,),
                 )
                 row = cur.fetchone()
@@ -784,7 +790,8 @@ class PostgresRepository:
                     "mime_type": row["mime_type"],
                     "file_name": row["file_name"],
                     "file_size": int(row["file_size"]),
-                    "data": bytes(row["data"]),
+                    "file_path": row["file_path"] or "",
+                    "data": bytes(row["data"] or b""),
                 }
 
     def update_gallery(self, gallery_id: int, patch: dict[str, Any]) -> dict[str, Any]:
@@ -828,12 +835,22 @@ class PostgresRepository:
         return updated
 
     def delete_gallery(self, gallery_id: int) -> None:
+        stored_path = ""
         with self._connect() as conn:
             with conn.cursor() as cur:
+                cur.execute("SELECT COALESCE(file_path, '') AS file_path FROM gallery_media WHERE gallery_id = %s", (gallery_id,))
+                media_row = cur.fetchone()
+                if media_row:
+                    stored_path = media_row["file_path"] or ""
                 cur.execute("DELETE FROM gallery WHERE id = %s RETURNING id", (gallery_id,))
                 if not cur.fetchone():
                     raise NotFoundError("Gallery item not found")
             conn.commit()
+        if stored_path:
+            try:
+                Path(stored_path).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def create_lyric(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._connect() as conn:
@@ -851,8 +868,8 @@ class PostgresRepository:
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "INSERT INTO seva_ledger (seva_code, category, amount, donor_name, phone, sankalpam, upi_txn_id) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *",
-                    (seva_code, payload["category"].strip(), float(payload["amount"]), payload["donor_name"].strip(), payload["phone"].strip(), (payload.get("sankalpam") or "").strip(), payload["upi_txn_id"].strip()),
+                    "INSERT INTO seva_ledger (seva_code, category, amount, donor_name, donor_email, phone, sankalpam, upi_txn_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING *",
+                    (seva_code, payload["category"].strip(), float(payload["amount"]), payload["donor_name"].strip(), (payload.get("donor_email") or "").strip(), payload["phone"].strip(), (payload.get("sankalpam") or "").strip(), payload["upi_txn_id"].strip()),
                 )
                 row = _serialize_row(dict(cur.fetchone()))
             conn.commit()
@@ -952,7 +969,8 @@ class SqliteDevRepository:
                     mime_type TEXT NOT NULL,
                     file_name TEXT NOT NULL,
                     file_size INTEGER NOT NULL,
-                    data BLOB NOT NULL,
+                    file_path TEXT DEFAULT '',
+                    data BLOB NOT NULL DEFAULT X'',
                     created_at TEXT DEFAULT CURRENT_TIMESTAMP
                 );
                 CREATE TABLE IF NOT EXISTS lyrics (
@@ -969,6 +987,7 @@ class SqliteDevRepository:
                     category TEXT NOT NULL,
                     amount REAL NOT NULL,
                     donor_name TEXT NOT NULL,
+                    donor_email TEXT DEFAULT '',
                     phone TEXT NOT NULL,
                     sankalpam TEXT,
                     upi_txn_id TEXT NOT NULL,
@@ -986,6 +1005,12 @@ class SqliteDevRepository:
                 conn.execute("ALTER TABLE gallery ADD COLUMN is_featured INTEGER NOT NULL DEFAULT 0")
             if "display_order" not in existing_cols:
                 conn.execute("ALTER TABLE gallery ADD COLUMN display_order INTEGER NOT NULL DEFAULT 0")
+            media_cols = {row[1] for row in conn.execute("PRAGMA table_info(gallery_media)").fetchall()}
+            if "file_path" not in media_cols:
+                conn.execute("ALTER TABLE gallery_media ADD COLUMN file_path TEXT DEFAULT ''")
+            seva_cols = {row[1] for row in conn.execute("PRAGMA table_info(seva_ledger)").fetchall()}
+            if "donor_email" not in seva_cols:
+                conn.execute("ALTER TABLE seva_ledger ADD COLUMN donor_email TEXT DEFAULT ''")
             c = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
             if c == 0:
                 seeds = _seed_payloads()
@@ -1274,8 +1299,11 @@ class SqliteDevRepository:
         file_bytes: bytes,
         mime_type: str,
         file_name: str,
+        file_path: str = "",
+        file_size: int | None = None,
     ) -> dict[str, Any]:
         media_type = "video" if (payload.get("media_type") == "video" or mime_type.startswith("video/")) else "photo"
+        actual_size = int(file_size) if file_size is not None else len(file_bytes)
         with self._connect() as conn:
             cur = conn.execute(
                 """
@@ -1303,8 +1331,8 @@ class SqliteDevRepository:
             video_url = media_url if media_type == "video" else ""
             conn.execute("UPDATE gallery SET image_url = ?, video_url = ? WHERE id = ?", (image_url, video_url, gid))
             conn.execute(
-                "INSERT INTO gallery_media (gallery_id, mime_type, file_name, file_size, data) VALUES (?, ?, ?, ?, ?)",
-                (gid, mime_type, file_name, len(file_bytes), file_bytes),
+                "INSERT INTO gallery_media (gallery_id, mime_type, file_name, file_size, file_path, data) VALUES (?, ?, ?, ?, ?, ?)",
+                (gid, mime_type, file_name, actual_size, file_path, file_bytes),
             )
             conn.commit()
             return _row_to_gallery(dict(conn.execute("SELECT * FROM gallery WHERE id = ?", (gid,)).fetchone()))
@@ -1312,7 +1340,7 @@ class SqliteDevRepository:
     def get_gallery_media(self, gallery_id: int) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT mime_type, file_name, file_size, data FROM gallery_media WHERE gallery_id = ?",
+                "SELECT mime_type, file_name, file_size, COALESCE(file_path, '') AS file_path, data FROM gallery_media WHERE gallery_id = ?",
                 (gallery_id,),
             ).fetchone()
             if not row:
@@ -1321,7 +1349,8 @@ class SqliteDevRepository:
                 "mime_type": row["mime_type"],
                 "file_name": row["file_name"],
                 "file_size": int(row["file_size"]),
-                "data": bytes(row["data"]),
+                "file_path": row["file_path"] or "",
+                "data": bytes(row["data"] or b""),
             }
 
     def update_gallery(self, gallery_id: int, patch: dict[str, Any]) -> dict[str, Any]:
@@ -1357,13 +1386,22 @@ class SqliteDevRepository:
             return _row_to_gallery(dict(conn.execute("SELECT * FROM gallery WHERE id = ?", (gallery_id,)).fetchone()))
 
     def delete_gallery(self, gallery_id: int) -> None:
+        stored_path = ""
         with self._connect() as conn:
             conn.execute("PRAGMA foreign_keys = ON")
+            row = conn.execute("SELECT COALESCE(file_path, '') AS file_path FROM gallery_media WHERE gallery_id = ?", (gallery_id,)).fetchone()
+            if row:
+                stored_path = row["file_path"] or ""
             cur = conn.execute("DELETE FROM gallery WHERE id = ?", (gallery_id,))
             if cur.rowcount == 0:
                 raise NotFoundError("Gallery item not found")
             conn.execute("DELETE FROM gallery_media WHERE gallery_id = ?", (gallery_id,))
             conn.commit()
+        if stored_path:
+            try:
+                Path(stored_path).unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def create_lyric(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._connect() as conn:
@@ -1378,8 +1416,8 @@ class SqliteDevRepository:
         seva_code = f"SEVA-{datetime.now().strftime('%H%M%S')[-4:]}-{os.urandom(1).hex().upper()}"
         with self._connect() as conn:
             cur = conn.execute(
-                "INSERT INTO seva_ledger (seva_code, category, amount, donor_name, phone, sankalpam, upi_txn_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (seva_code, payload["category"].strip(), float(payload["amount"]), payload["donor_name"].strip(), payload["phone"].strip(), (payload.get("sankalpam") or "").strip(), payload["upi_txn_id"].strip()),
+                "INSERT INTO seva_ledger (seva_code, category, amount, donor_name, donor_email, phone, sankalpam, upi_txn_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (seva_code, payload["category"].strip(), float(payload["amount"]), payload["donor_name"].strip(), (payload.get("donor_email") or "").strip(), payload["phone"].strip(), (payload.get("sankalpam") or "").strip(), payload["upi_txn_id"].strip()),
             )
             conn.commit()
             row = dict(conn.execute("SELECT * FROM seva_ledger WHERE id = ?", (cur.lastrowid,)).fetchone())
