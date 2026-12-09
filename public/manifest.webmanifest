@@ -1,0 +1,17 @@
+{
+  "name": "Bhajan Sankara",
+  "short_name": "Bhajan Sankara",
+  "description": "A Musical Collective Celebrating Tradition, Culture & Devotion",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#FAF6EE",
+  "theme_color": "#3d1d0c",
+  "icons": [
+    {
+      "src": "./app-logo.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "any maskable"
+    }
+  ]
+}

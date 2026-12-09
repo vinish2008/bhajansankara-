@@ -1,0 +1,29 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+bhajan*.txt
+
+# Node / Frontend
+node_modules/
+dist/
+
+# Python / Backend
+backend/__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+backend/*.db
+*.db
+
+# Android / Capacitor Build Outputs
+android/app/build/
+android/build/
+android/.gradle/
+android/local.properties
+android/app/src/main/assets/public/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.tsbuildinfo
