@@ -103,3 +103,22 @@ CREATE TABLE IF NOT EXISTS seva_ledger (
     upi_txn_id VARCHAR(100) NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS email_outbox (
+    id SERIAL PRIMARY KEY,
+    reference_id TEXT NOT NULL,
+    recipient_email TEXT NOT NULL,
+    recipient_name TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL,
+    html_body TEXT NOT NULL,
+    email_type VARCHAR(40) NOT NULL DEFAULT 'approval',
+    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+    attempts INT NOT NULL DEFAULT 0,
+    last_error TEXT DEFAULT '',
+    provider_used VARCHAR(40) DEFAULT '',
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    sent_at TIMESTAMP NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_outbox_status_attempts
+    ON email_outbox (status, attempts);

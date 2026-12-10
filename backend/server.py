@@ -34,7 +34,11 @@ from backend.db import (
     export_ledger_csv,
     get_owner_pin,
 )
-from backend.mailer import send_approval_email, send_seva_thankyou_email
+from backend.mailer import (
+    build_approval_email_bodies,
+    build_seva_thankyou_email_bodies,
+    deliver_raw_email,
+)
 
 DIST_DIR = ROOT_DIR / "dist"
 ASSETS_DIR = ROOT_DIR / "assets"
@@ -47,6 +51,7 @@ subscribers: set[asyncio.Queue[str]] = set()
 admin_sessions: dict[str, float] = {}  # token -> expiry timestamp
 SESSION_TTL_SECONDS = 60 * 60 * 8  # 8 hours
 repo = None
+_outbox_flush_running = False
 
 
 async def broadcast_sync(reason: str) -> None:
@@ -58,10 +63,120 @@ async def broadcast_sync(reason: str) -> None:
             pass
 
 
+def _send_and_persist_outbox(
+    reference_id: str,
+    email_type: str,
+    recipient_email: str,
+    recipient_name: str,
+    subject: str,
+    plain_text: str,
+    html_body: str,
+) -> dict[str, object]:
+    recipient = (recipient_email or "").strip()
+    if not recipient:
+        return {
+            "sent": False,
+            "smtp_status": "skipped_no_email",
+            "subject": subject,
+            "error_detail": "No recipient email address provided.",
+            "provider_used": "",
+        }
+
+    r = get_repo()
+    outbox_id = r.enqueue_outbox_email(
+        reference_id=reference_id,
+        recipient_email=recipient,
+        recipient_name=recipient_name,
+        subject=subject,
+        html_body=html_body,
+        email_type=email_type,
+    )
+    try:
+        result = deliver_raw_email(
+            recipient_email=recipient,
+            recipient_name=recipient_name,
+            subject=subject,
+            html_body=html_body,
+            plain_text=plain_text,
+            log_ref=reference_id,
+        )
+    except Exception as exc:
+        result = {
+            "sent": False,
+            "smtp_status": "failed",
+            "subject": subject,
+            "error_detail": str(exc),
+            "provider_used": "",
+        }
+    r.mark_outbox_result(
+        outbox_id=outbox_id,
+        sent=bool(result.get("sent")),
+        provider_used=str(result.get("provider_used") or ""),
+        last_error=str(result.get("error_detail") or ""),
+    )
+    return result
+
+
+def flush_email_outbox(limit: int = 5) -> int:
+    r = get_repo()
+    pending = r.list_pending_outbox_emails(limit=limit)
+    sent_count = 0
+    for row in pending:
+        try:
+            result = deliver_raw_email(
+                recipient_email=row["recipient_email"],
+                recipient_name=row.get("recipient_name") or "",
+                subject=row["subject"],
+                html_body=row["html_body"],
+                plain_text="",
+                log_ref=row["reference_id"],
+            )
+        except Exception as exc:
+            result = {
+                "sent": False,
+                "smtp_status": "failed",
+                "subject": row["subject"],
+                "error_detail": str(exc),
+                "provider_used": "",
+            }
+        r.mark_outbox_result(
+            outbox_id=int(row["id"]),
+            sent=bool(result.get("sent")),
+            provider_used=str(result.get("provider_used") or ""),
+            last_error=str(result.get("error_detail") or ""),
+        )
+        if result.get("sent"):
+            sent_count += 1
+    return sent_count
+
+
+async def _flush_outbox_bg() -> None:
+    global _outbox_flush_running
+    if _outbox_flush_running:
+        return
+    _outbox_flush_running = True
+    try:
+        await asyncio.to_thread(flush_email_outbox, 5)
+    except Exception:
+        pass
+    finally:
+        _outbox_flush_running = False
+
+
+def _schedule_outbox_flush() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+        if not _outbox_flush_running:
+            loop.create_task(_flush_outbox_bg())
+    except RuntimeError:
+        pass
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global repo
     repo = create_repository()
+    _schedule_outbox_flush()
     yield
 
 
@@ -218,6 +333,7 @@ def _authorize_team_or_bearer(code: str, authorization: str | None) -> None:
 def api_health(request: Request):
     if request.method == "HEAD":
         return Response(status_code=200)
+    _schedule_outbox_flush()
     return {"ok": True, "db_mode": get_repo().mode}
 
 
@@ -236,6 +352,7 @@ def api_root(request: Request):
 
 @app.get("/api/bootstrap")
 def api_bootstrap():
+    _schedule_outbox_flush()
     return get_repo().get_public_bootstrap()
 
 
@@ -265,8 +382,7 @@ async def api_complete_payment(req_id: int, body: PaymentCompleteBody):
 async def api_create_seva(body: SevaCreate):
     created = get_repo().create_seva(body.model_dump())
     try:
-        email_result = send_seva_thankyou_email(
-            recipient_email=created.get("donor_email") or body.donor_email,
+        subject, plain_text, html_body = build_seva_thankyou_email_bodies(
             donor_name=created["donor_name"],
             category=created["category"],
             amount=float(created["amount"]),
@@ -275,12 +391,23 @@ async def api_create_seva(body: SevaCreate):
             sankalpam=created.get("sankalpam") or "",
             seva_date=str(created.get("created_at") or "")[:10],
         )
+        email_result = await asyncio.to_thread(
+            _send_and_persist_outbox,
+            created["seva_code"],
+            "seva_thankyou",
+            created.get("donor_email") or body.donor_email,
+            created["donor_name"],
+            subject,
+            plain_text,
+            html_body,
+        )
     except Exception as exc:
         email_result = {
             "sent": False,
             "smtp_status": "error",
             "subject": "",
             "error_detail": str(exc),
+            "provider_used": "",
         }
     await broadcast_sync("seva_created")
     return {**created, "email": email_result}
@@ -321,8 +448,7 @@ async def api_admin_approve(
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    smtp_result = send_approval_email(
-        recipient_email=updated["requester_email"],
+    subject, plain_text, html_body = build_approval_email_bodies(
         requester_name=updated["requester_name"],
         concept_title=updated["concept_title"],
         slot_date=updated["slot_date"],
@@ -331,16 +457,77 @@ async def api_admin_approve(
         request_code=updated["request_code"],
         admin_note=updated["admin_note"],
     )
+    smtp_result = await asyncio.to_thread(
+        _send_and_persist_outbox,
+        updated["request_code"],
+        "approval",
+        updated["requester_email"],
+        updated["requester_name"],
+        subject,
+        plain_text,
+        html_body,
+    )
     r.log_email_attempt(
         req_id=updated["id"],
         recipient=updated["requester_email"],
-        subject=smtp_result["subject"],
+        subject=str(smtp_result["subject"]),
         admin_note=updated["admin_note"],
-        smtp_status=smtp_result["smtp_status"],
-        error_detail=smtp_result["error_detail"],
+        smtp_status=str(smtp_result["smtp_status"]),
+        error_detail=str(smtp_result["error_detail"]),
     )
     await broadcast_sync("request_approved")
     return {"request": updated, "smtp": smtp_result}
+
+
+@app.post("/api/requests/{request_id}/resend-email")
+async def api_resend_approval_email(
+    request_id: int,
+    code: str = Query(default=""),
+    x_team_code: str = Header(default=""),
+    authorization: str | None = Header(default=None),
+):
+    _authorize_team_or_bearer(code or x_team_code, authorization)
+    r = get_repo()
+    try:
+        req_item = r.get_request_by_id(request_id)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    if req_item["status"] not in ("approved", "confirmed"):
+        raise HTTPException(
+            status_code=409,
+            detail="Only approved or confirmed requests can resend an approval email.",
+        )
+
+    subject, plain_text, html_body = build_approval_email_bodies(
+        requester_name=req_item["requester_name"],
+        concept_title=req_item["concept_title"],
+        slot_date=req_item["slot_date"],
+        slot_time=req_item["slot_time"],
+        venue=req_item["venue"],
+        request_code=req_item["request_code"],
+        admin_note=req_item.get("admin_note") or "",
+    )
+    smtp_result = await asyncio.to_thread(
+        _send_and_persist_outbox,
+        req_item["request_code"],
+        "approval_resend",
+        req_item["requester_email"],
+        req_item["requester_name"],
+        subject,
+        plain_text,
+        html_body,
+    )
+    r.log_email_attempt(
+        req_id=req_item["id"],
+        recipient=req_item["requester_email"],
+        subject=str(smtp_result["subject"]),
+        admin_note=req_item.get("admin_note") or "",
+        smtp_status=str(smtp_result["smtp_status"]),
+        error_detail=str(smtp_result["error_detail"]),
+    )
+    await broadcast_sync("email_resent")
+    return {"request": req_item, "smtp": smtp_result}
 
 
 @app.post("/api/admin/requests/{req_id}/reject")

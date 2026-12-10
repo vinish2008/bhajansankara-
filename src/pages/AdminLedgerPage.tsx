@@ -28,7 +28,7 @@ export const AdminLedgerPage: React.FC<AdminLedgerPageProps> = ({
   const [adminNotes, setAdminNotes] = useState<Record<number, string>>({});
   const [busyId, setBusyId] = useState<number | null>(null);
   const [lastSmtpBanner, setLastSmtpBanner] = useState<{
-    code: string;
+    headline: string;
     email: string;
     status: string;
     detail: string;
@@ -153,7 +153,7 @@ export const AdminLedgerPage: React.FC<AdminLedgerPageProps> = ({
       await loadSnapshot(token);
       await onRefreshPublic();
       setLastSmtpBanner({
-        code: res.request.request_code,
+        headline: `${res.request.request_code} Approved • Calendar Marked Red (Confirmed) • Payment Unlocked`,
         email: res.request.requester_email,
         status: res.smtp.smtp_status,
         detail: res.smtp.error_detail,
@@ -180,6 +180,29 @@ export const AdminLedgerPage: React.FC<AdminLedgerPageProps> = ({
       onToast(`${res.request.request_code} declined.`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Action failed');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleResendEmail = async (reqId: number) => {
+    setBusyId(reqId);
+    try {
+      const res = await api.resendApprovalEmail(token, reqId);
+      await loadSnapshot(token);
+      setLastSmtpBanner({
+        headline: `${res.request.request_code} — Approval Email Retry`,
+        email: res.request.requester_email,
+        status: res.smtp.smtp_status,
+        detail: res.smtp.error_detail,
+      });
+      if (res.smtp.sent) {
+        onToast(`Approval email resent to ${res.request.requester_email}!`);
+      } else {
+        onToast(`Resend attempt finished (status: ${res.smtp.smtp_status}).`);
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to resend approval email');
     } finally {
       setBusyId(null);
     }
@@ -252,9 +275,7 @@ export const AdminLedgerPage: React.FC<AdminLedgerPageProps> = ({
         >
           <Mail size={18} style={{ flexShrink: 0, marginTop: 2 }} />
           <div>
-            <strong>
-              {lastSmtpBanner.code} Approved • Calendar Marked Red (Confirmed) • Payment Unlocked
-            </strong>
+            <strong>{lastSmtpBanner.headline}</strong>
             <div style={{ fontSize: 12.5, marginTop: 2 }}>
               Recipient: <strong>{lastSmtpBanner.email}</strong> • SMTP Status:{' '}
               <strong>{lastSmtpBanner.status}</strong>
@@ -367,15 +388,28 @@ export const AdminLedgerPage: React.FC<AdminLedgerPageProps> = ({
                 {req.admin_note ? ` • Note: ${req.admin_note}` : ''}
               </span>
             </div>
-            {req.status === 'approved' && (
-              <span className="status-pill status-pill--green">Approved (Payment Unlocked)</span>
-            )}
-            {req.status === 'confirmed' && (
-              <span className="status-pill status-pill--navy">
-                Confirmed ({req.payment_mode}: {req.payment_ref || 'Paid'})
-              </span>
-            )}
-            {req.status === 'rejected' && <span className="status-pill status-pill--red">Declined</span>}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              {req.status === 'approved' && (
+                <span className="status-pill status-pill--green">Approved (Payment Unlocked)</span>
+              )}
+              {req.status === 'confirmed' && (
+                <span className="status-pill status-pill--navy">
+                  Confirmed ({req.payment_mode}: {req.payment_ref || 'Paid'})
+                </span>
+              )}
+              {req.status === 'rejected' && <span className="status-pill status-pill--red">Declined</span>}
+              {(req.status === 'approved' || req.status === 'confirmed') && (
+                <button
+                  type="button"
+                  className="btn-outline"
+                  disabled={busyId === req.id}
+                  onClick={() => handleResendEmail(req.id)}
+                  style={{ padding: '6px 10px', fontSize: 12, minHeight: 34 }}
+                >
+                  <Mail size={13} /> {busyId === req.id ? 'Sending...' : 'Resend Email'}
+                </button>
+              )}
+            </div>
           </div>
         ))}
       </section>

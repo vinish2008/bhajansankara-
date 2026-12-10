@@ -216,6 +216,15 @@ export const api = {
       body: JSON.stringify({ admin_note }),
     }),
 
+  resendApprovalEmail: (token: string, requestId: number) =>
+    requestJson<{
+      request: AdminRequest;
+      smtp: { sent: boolean; smtp_status: string; subject: string; error_detail: string };
+    }>(`/api/requests/${requestId}/resend-email`, {
+      method: 'POST',
+      headers: bearerHeader(token),
+    }),
+
   exportLedger: async (token: string, format: 'csv' | 'json') => {
     const res = await fetch(apiUrl(`/api/admin/export?format=${format}`), {
       headers: bearerHeader(token),

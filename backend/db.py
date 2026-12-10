@@ -382,6 +382,25 @@ class PostgresRepository:
                 cur.execute("ALTER TABLE gallery_media ALTER COLUMN file_size TYPE BIGINT")
                 cur.execute("ALTER TABLE gallery_media ADD COLUMN IF NOT EXISTS file_path TEXT DEFAULT ''")
                 cur.execute("ALTER TABLE seva_ledger ADD COLUMN IF NOT EXISTS donor_email TEXT DEFAULT ''")
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS email_outbox (
+                        id SERIAL PRIMARY KEY,
+                        reference_id TEXT NOT NULL,
+                        recipient_email TEXT NOT NULL,
+                        recipient_name TEXT NOT NULL DEFAULT '',
+                        subject TEXT NOT NULL,
+                        html_body TEXT NOT NULL,
+                        email_type VARCHAR(40) NOT NULL DEFAULT 'approval',
+                        status VARCHAR(20) NOT NULL DEFAULT 'pending',
+                        attempts INT NOT NULL DEFAULT 0,
+                        last_error TEXT DEFAULT '',
+                        provider_used VARCHAR(40) DEFAULT '',
+                        created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                        sent_at TIMESTAMP NULL
+                    )
+                    """
+                )
                 cur.execute("SELECT COUNT(*) AS c FROM requests")
                 if cur.fetchone()["c"] == 0:
                     seeds = _seed_payloads()
@@ -633,6 +652,80 @@ class PostgresRepository:
                 )
             conn.commit()
 
+    def enqueue_outbox_email(
+        self,
+        reference_id: str,
+        recipient_email: str,
+        recipient_name: str,
+        subject: str,
+        html_body: str,
+        email_type: str = "approval",
+    ) -> int:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO email_outbox
+                      (reference_id, recipient_email, recipient_name, subject, html_body, email_type, status, attempts)
+                    VALUES (%s, %s, %s, %s, %s, %s, 'pending', 0)
+                    RETURNING id
+                    """,
+                    (reference_id, recipient_email, recipient_name, subject, html_body, email_type),
+                )
+                outbox_id = int(cur.fetchone()["id"])
+            conn.commit()
+        return outbox_id
+
+    def mark_outbox_result(
+        self,
+        outbox_id: int,
+        sent: bool,
+        provider_used: str = "",
+        last_error: str = "",
+    ) -> None:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                if sent:
+                    cur.execute(
+                        """
+                        UPDATE email_outbox
+                        SET status = 'sent',
+                            attempts = attempts + 1,
+                            provider_used = %s,
+                            last_error = '',
+                            sent_at = NOW()
+                        WHERE id = %s
+                        """,
+                        (provider_used, outbox_id),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE email_outbox
+                        SET status = 'failed',
+                            attempts = attempts + 1,
+                            provider_used = %s,
+                            last_error = %s
+                        WHERE id = %s
+                        """,
+                        (provider_used, last_error, outbox_id),
+                    )
+            conn.commit()
+
+    def list_pending_outbox_emails(self, limit: int = 5) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT * FROM email_outbox
+                    WHERE status IN ('pending', 'failed') AND attempts < 8
+                    ORDER BY id ASC
+                    LIMIT %s
+                    """,
+                    (limit,),
+                )
+                return [_serialize_row(dict(r)) for r in cur.fetchall()]
+
     def reject_request(self, req_id: int, admin_note: str = "") -> dict[str, Any]:
         with self._connect() as conn:
             with conn.transaction():
@@ -647,6 +740,15 @@ class PostgresRepository:
                     updated = _row_to_request(cur.fetchone())
                     cur.execute("DELETE FROM calendar_slots WHERE request_id = %s", (req_id,))
         return updated
+
+    def get_request_by_id(self, req_id: int) -> dict[str, Any]:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM requests WHERE id = %s", (req_id,))
+                row = cur.fetchone()
+                if not row:
+                    raise NotFoundError("Request not found")
+                return _row_to_request(row)
 
     def complete_payment(self, req_id: int, payment_mode: str, payment_ref: str = "") -> dict[str, Any]:
         with self._connect() as conn:
@@ -993,6 +1095,21 @@ class SqliteDevRepository:
                     upi_txn_id TEXT NOT NULL,
                     created_at TEXT DEFAULT CURRENT_TIMESTAMP
                 );
+                CREATE TABLE IF NOT EXISTS email_outbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    reference_id TEXT NOT NULL,
+                    recipient_email TEXT NOT NULL,
+                    recipient_name TEXT NOT NULL DEFAULT '',
+                    subject TEXT NOT NULL,
+                    html_body TEXT NOT NULL,
+                    email_type TEXT NOT NULL DEFAULT 'approval',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT DEFAULT '',
+                    provider_used TEXT DEFAULT '',
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    sent_at TEXT
+                );
                 """
             )
             conn.execute("PRAGMA foreign_keys = ON")
@@ -1217,6 +1334,75 @@ class SqliteDevRepository:
             )
             conn.commit()
 
+    def enqueue_outbox_email(
+        self,
+        reference_id: str,
+        recipient_email: str,
+        recipient_name: str,
+        subject: str,
+        html_body: str,
+        email_type: str = "approval",
+    ) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO email_outbox
+                  (reference_id, recipient_email, recipient_name, subject, html_body, email_type, status, attempts)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', 0)
+                """,
+                (reference_id, recipient_email, recipient_name, subject, html_body, email_type),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+
+    def mark_outbox_result(
+        self,
+        outbox_id: int,
+        sent: bool,
+        provider_used: str = "",
+        last_error: str = "",
+    ) -> None:
+        with self._connect() as conn:
+            if sent:
+                conn.execute(
+                    """
+                    UPDATE email_outbox
+                    SET status = 'sent',
+                        attempts = attempts + 1,
+                        provider_used = ?,
+                        last_error = '',
+                        sent_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                    """,
+                    (provider_used, outbox_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE email_outbox
+                    SET status = 'failed',
+                        attempts = attempts + 1,
+                        provider_used = ?,
+                        last_error = ?
+                    WHERE id = ?
+                    """,
+                    (provider_used, last_error, outbox_id),
+                )
+            conn.commit()
+
+    def list_pending_outbox_emails(self, limit: int = 5) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM email_outbox
+                WHERE status IN ('pending', 'failed') AND attempts < 8
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
     def reject_request(self, req_id: int, admin_note: str = "") -> dict[str, Any]:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM requests WHERE id = ?", (req_id,)).fetchone()
@@ -1230,6 +1416,13 @@ class SqliteDevRepository:
             conn.commit()
             updated = conn.execute("SELECT * FROM requests WHERE id = ?", (req_id,)).fetchone()
         return _row_to_request(dict(updated))
+
+    def get_request_by_id(self, req_id: int) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM requests WHERE id = ?", (req_id,)).fetchone()
+            if not row:
+                raise NotFoundError("Request not found")
+            return _row_to_request(dict(row))
 
     def complete_payment(self, req_id: int, payment_mode: str, payment_ref: str = "") -> dict[str, Any]:
         with self._connect() as conn:

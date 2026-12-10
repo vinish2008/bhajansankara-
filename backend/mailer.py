@@ -10,6 +10,7 @@ import html
 import json
 import logging
 import os
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -23,7 +24,10 @@ load_dotenv(ROOT_DIR / ".env")
 logger = logging.getLogger("bhajansankara.mailer")
 
 BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
+RESEND_API_URL = "https://api.resend.com/emails"
 SENDER_IDENTITY = {"name": "Bhajan Sankara", "email": "bhajansankara@gmail.com"}
+RETRYABLE_HTTP_CODES = {429, 502, 503, 504}
+RETRY_BACKOFF_SECONDS = (1.5, 3.0, 4.5)  # Up to 3 retries on transient errors
 
 
 def build_approval_email_bodies(
@@ -109,13 +113,14 @@ def _send_via_brevo(
 ) -> dict[str, Any]:
     brevo_api_key = os.getenv("BREVO_API_KEY", "").strip()
     if not brevo_api_key:
-        detail = "BREVO_API_KEY not configured in environment; logged without sending."
-        logger.info("Email skipped for %s (%s): %s", recipient_email, log_ref, detail)
+        detail = "BREVO_API_KEY not configured in environment."
+        logger.info("Brevo skipped for %s (%s): %s", recipient_email, log_ref, detail)
         return {
             "sent": False,
             "smtp_status": "skipped_unconfigured",
             "subject": subject,
             "error_detail": detail,
+            "provider_used": "",
         }
 
     payload = {
@@ -127,53 +132,245 @@ def _send_via_brevo(
     }
     body_bytes = json.dumps(payload).encode("utf-8")
 
+    last_detail = "Unknown Brevo error"
+    max_attempts = len(RETRY_BACKOFF_SECONDS) + 1  # initial attempt + 3 retries
+
+    for attempt in range(max_attempts):
+        req = urllib.request.Request(
+            BREVO_API_URL,
+            data=body_bytes,
+            method="POST",
+            headers={
+                "api-key": brevo_api_key,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if resp.status in (200, 201):
+                    logger.info("Email sent via Brevo API to %s (%s)", recipient_email, log_ref)
+                    return {
+                        "sent": True,
+                        "smtp_status": "sent",
+                        "subject": subject,
+                        "error_detail": "",
+                        "provider_used": "brevo",
+                    }
+                last_detail = f"Unexpected Brevo HTTP status: {resp.status}"
+                logger.warning("Brevo send returned unexpected status for %s: %s", recipient_email, last_detail)
+                break
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace").strip()
+            last_detail = f"HTTP {exc.code}: {err_body}" if err_body else f"HTTP {exc.code}"
+            if exc.code in RETRYABLE_HTTP_CODES and attempt < len(RETRY_BACKOFF_SECONDS):
+                delay = RETRY_BACKOFF_SECONDS[attempt]
+                logger.warning(
+                    "Transient Brevo HTTP %s for %s (%s); retrying in %.1fs (retry %d/3)...",
+                    exc.code,
+                    recipient_email,
+                    log_ref,
+                    delay,
+                    attempt + 1,
+                )
+                time.sleep(delay)
+                continue
+            logger.warning("Brevo API HTTP error for %s: %s", recipient_email, last_detail)
+            break
+        except (urllib.error.URLError, TimeoutError) as exc:
+            last_detail = str(exc)
+            if attempt < len(RETRY_BACKOFF_SECONDS):
+                delay = RETRY_BACKOFF_SECONDS[attempt]
+                logger.warning(
+                    "Transient Brevo network/timeout error for %s (%s): %s; retrying in %.1fs (retry %d/3)...",
+                    recipient_email,
+                    log_ref,
+                    last_detail,
+                    delay,
+                    attempt + 1,
+                )
+                time.sleep(delay)
+                continue
+            logger.warning("Brevo API network error for %s after retries: %s", recipient_email, last_detail)
+            break
+        except Exception as exc:
+            last_detail = str(exc)
+            logger.warning("Brevo API send failed for %s: %s", recipient_email, last_detail)
+            break
+
+    return {
+        "sent": False,
+        "smtp_status": "failed",
+        "subject": subject,
+        "error_detail": last_detail,
+        "provider_used": "brevo",
+    }
+
+
+def _send_via_resend(
+    recipient_email: str,
+    recipient_name: str,
+    subject: str,
+    plain_text: str,
+    html_body: str,
+    log_ref: str,
+) -> dict[str, Any]:
+    resend_api_key = os.getenv("RESEND_API_KEY", "").strip()
+    if not resend_api_key:
+        return {
+            "sent": False,
+            "smtp_status": "skipped_unconfigured",
+            "subject": subject,
+            "error_detail": "RESEND_API_KEY not configured.",
+            "provider_used": "",
+        }
+
+    from_addr = (
+        os.getenv("RESEND_FROM", "").strip()
+        or f'{SENDER_IDENTITY["name"]} <{SENDER_IDENTITY["email"]}>'
+    )
+    payload: dict[str, Any] = {
+        "from": from_addr,
+        "to": [recipient_email],
+        "subject": subject,
+        "html": html_body,
+    }
+    if plain_text:
+        payload["text"] = plain_text
+
     req = urllib.request.Request(
-        BREVO_API_URL,
-        data=body_bytes,
+        RESEND_API_URL,
+        data=json.dumps(payload).encode("utf-8"),
         method="POST",
         headers={
-            "api-key": brevo_api_key,
+            "Authorization": f"Bearer {resend_api_key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
         },
     )
-
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
             if resp.status in (200, 201):
-                logger.info("Email sent via Brevo API to %s (%s)", recipient_email, log_ref)
+                logger.info("Email sent via Resend API failover to %s (%s)", recipient_email, log_ref)
                 return {
                     "sent": True,
                     "smtp_status": "sent",
                     "subject": subject,
                     "error_detail": "",
+                    "provider_used": "resend",
                 }
-            detail = f"Unexpected Brevo HTTP status: {resp.status}"
-            logger.warning("Brevo send returned unexpected status for %s: %s", recipient_email, detail)
+            detail = f"Unexpected Resend HTTP status: {resp.status}"
+            logger.warning("Resend returned unexpected status for %s: %s", recipient_email, detail)
             return {
                 "sent": False,
                 "smtp_status": "failed",
                 "subject": subject,
                 "error_detail": detail,
+                "provider_used": "resend",
             }
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace").strip()
         detail = f"HTTP {exc.code}: {err_body}" if err_body else f"HTTP {exc.code}"
-        logger.warning("Brevo API HTTP error for %s: %s", recipient_email, detail)
+        logger.warning("Resend API HTTP error for %s: %s", recipient_email, detail)
         return {
             "sent": False,
             "smtp_status": "failed",
             "subject": subject,
             "error_detail": detail,
+            "provider_used": "resend",
         }
     except Exception as exc:
-        logger.warning("Brevo API send failed for %s: %s", recipient_email, exc)
+        logger.warning("Resend API send failed for %s: %s", recipient_email, exc)
         return {
             "sent": False,
             "smtp_status": "failed",
             "subject": subject,
             "error_detail": str(exc),
+            "provider_used": "resend",
         }
+
+
+def deliver_raw_email(
+    recipient_email: str,
+    recipient_name: str,
+    subject: str,
+    html_body: str,
+    plain_text: str = "",
+    log_ref: str = "",
+) -> dict[str, Any]:
+    recipient = (recipient_email or "").strip()
+    if not recipient:
+        return {
+            "sent": False,
+            "smtp_status": "skipped_no_email",
+            "subject": subject,
+            "error_detail": "No recipient email address provided.",
+            "provider_used": "",
+        }
+
+    brevo_key = os.getenv("BREVO_API_KEY", "").strip()
+    resend_key = os.getenv("RESEND_API_KEY", "").strip()
+    if not brevo_key and not resend_key:
+        detail = "Neither BREVO_API_KEY nor RESEND_API_KEY is configured in environment."
+        logger.info("Email skipped for %s (%s): %s", recipient, log_ref, detail)
+        return {
+            "sent": False,
+            "smtp_status": "skipped_unconfigured",
+            "subject": subject,
+            "error_detail": detail,
+            "provider_used": "",
+        }
+
+    brevo_result: dict[str, Any] | None = None
+    if brevo_key:
+        brevo_result = _send_via_brevo(
+            recipient_email=recipient,
+            recipient_name=recipient_name,
+            subject=subject,
+            plain_text=plain_text,
+            html_body=html_body,
+            log_ref=log_ref,
+        )
+        if brevo_result["sent"]:
+            return brevo_result
+
+    if resend_key:
+        if brevo_result:
+            logger.warning(
+                "Brevo failed for %s (%s); failing over to Resend HTTPS API.",
+                recipient,
+                log_ref,
+            )
+        resend_result = _send_via_resend(
+            recipient_email=recipient,
+            recipient_name=recipient_name,
+            subject=subject,
+            plain_text=plain_text,
+            html_body=html_body,
+            log_ref=log_ref,
+        )
+        if resend_result["sent"]:
+            return resend_result
+        combined_err = (
+            f"Brevo: {brevo_result['error_detail']} | Resend: {resend_result['error_detail']}"
+            if brevo_result
+            else resend_result["error_detail"]
+        )
+        return {
+            "sent": False,
+            "smtp_status": "failed",
+            "subject": subject,
+            "error_detail": combined_err,
+            "provider_used": "brevo+resend" if brevo_result else "resend",
+        }
+
+    return brevo_result or {
+        "sent": False,
+        "smtp_status": "failed",
+        "subject": subject,
+        "error_detail": "Unknown email delivery failure.",
+        "provider_used": "",
+    }
 
 
 def send_approval_email(
@@ -195,12 +392,12 @@ def send_approval_email(
         request_code=request_code,
         admin_note=admin_note,
     )
-    return _send_via_brevo(
+    return deliver_raw_email(
         recipient_email=recipient_email,
         recipient_name=requester_name,
         subject=subject,
-        plain_text=plain_text,
         html_body=html_body,
+        plain_text=plain_text,
         log_ref=request_code,
     )
 
@@ -308,12 +505,13 @@ def send_seva_thankyou_email(
             "smtp_status": "skipped_no_email",
             "subject": subject,
             "error_detail": "No donor email address provided.",
+            "provider_used": "",
         }
-    return _send_via_brevo(
+    return deliver_raw_email(
         recipient_email=recipient,
         recipient_name=donor_name,
         subject=subject,
-        plain_text=plain_text,
         html_body=html_body,
+        plain_text=plain_text,
         log_ref=seva_code,
     )
